@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only hook system_server ("android") so no per-app scope checking is needed -->
+    <string-array name="xposed_scope">
+        <item>android</item>
+    </string-array>
+</resources>

@@ -1,0 +1,18 @@
+# Gradle & Android Studio
+.gradle/
+.kotlin/
+build/
+*/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Signing credentials & keystores (never commit)
+keystore.properties
+*.jks
+*.keystore
+*.p12
+
+# Local agent instructions (keep local)
+AGENTS.md
