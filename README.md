@@ -72,6 +72,17 @@ keyPassword=YOUR_KEY_PASSWORD
 
 或通过环境变量传入：`PERMGUARD_STORE_FILE`、`PERMGUARD_STORE_PASSWORD`、`PERMGUARD_KEY_ALIAS`、`PERMGUARD_KEY_PASSWORD`。
 
+### 4. GitHub Actions 自动构建与发布
+
+仓库已内置 [build.yml](.github/workflows/build.yml)：
+- 每次推送到 `main`、发起 PR 或手动触发时，自动执行 `testDebugUnitTest` + `assembleRelease`，并上传 `PermGuard-release-apk` 构建产物（保留 30 天）。
+- 推送形如 `v1.0.1` 的标签时，自动创建 GitHub Release 并挂载 `PermGuard-v1.0.1.apk`。
+- 如需 CI 自动使用正式签名，在仓库 **Settings → Secrets and variables → Actions** 中添加以下 4 个 Secrets（未配置时自动退回 debug 签名）：
+  - `PERMGUARD_KEYSTORE_BASE64`（`.jks` 文件的 Base64 编码）
+  - `PERMGUARD_STORE_PASSWORD`
+  - `PERMGUARD_KEY_ALIAS`
+  - `PERMGUARD_KEY_PASSWORD`
+
 ## 技术栈
 
 - **Kotlin** `2.3.0` / **AGP** `8.7.3` / **JDK 17**
