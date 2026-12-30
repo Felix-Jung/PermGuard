@@ -110,7 +110,10 @@ data class PermConfig(
     val blockedMobilePackages: Set<String> = emptySet(),
     val appLockEnabled: Boolean = false,
     val whitelistPackages: Set<String> = emptySet(),
-    val statsRetentionDays: Int = 30 // 7 | 14 | 30
+    val statsRetentionDays: Int = 30, // 7 | 14 | 30
+    val autoCheckUpdate: Boolean = true,
+    val lastUpdateCheckMs: Long = 0L,
+    val ignoredUpdateTag: String = ""
 ) {
     fun isWifiBlocked(pkg: String): Boolean = pkg in blockedWifiPackages
     fun isMobileBlocked(pkg: String): Boolean = pkg in blockedMobilePackages

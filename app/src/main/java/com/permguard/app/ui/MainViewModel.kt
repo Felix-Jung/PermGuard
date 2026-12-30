@@ -8,14 +8,17 @@ import android.os.Build
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.permguard.app.BuildConfig
 import com.permguard.app.data.ActivityStatsStore
 import com.permguard.app.data.AppAnalyticsSnapshot
 import com.permguard.app.data.GlobalAnalyticsSnapshot
 import com.permguard.app.data.PlaceNameResolver
 import com.permguard.app.data.PolicyStore
+import com.permguard.app.data.ReleaseInfo
 import com.permguard.app.data.StatsRange
 import com.permguard.app.data.UndoEntry
 import com.permguard.app.data.UndoHistoryStore
+import com.permguard.app.data.UpdateChecker
 import com.permguard.app.model.AppMetaInfo
 import com.permguard.app.model.AppPermState
 import com.permguard.app.model.InstalledAppInfo
@@ -71,6 +74,9 @@ data class MainUiState(
     val isDetailLoading: Boolean = false,
     val showOnboardingSheet: Boolean = false,
     val isRequestingAuth: Boolean = false,
+    val availableUpdate: ReleaseInfo? = null,
+    val isCheckingUpdate: Boolean = false,
+    val updateDownloadProgress: Float? = null,
     val busyMessage: String? = null,
     val snackbarMessage: String? = null
 ) {
@@ -191,6 +197,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermissionListener) }
         refreshAll()
+        viewModelScope.launch {
+            // Wait briefly for initial config load before silent auto-check
+            kotlinx.coroutines.delay(1_500L)
+            checkForUpdates(manual = false)
+        }
     }
 
     override fun onCleared() {
@@ -1829,6 +1840,130 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(snackbarMessage = "导入失败：备份 JSON 格式无效，请检查内容是否完整")
                 }
+            }
+        }
+    }
+
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val saved = withContext(Dispatchers.IO) {
+                PolicyStore.saveConfig(ctx, _uiState.value.config.copy(autoCheckUpdate = enabled))
+            }
+            _uiState.update {
+                it.copy(
+                    config = saved,
+                    snackbarMessage = if (enabled) "已开启启动时自动检测更新" else "已关闭自动检测更新"
+                )
+            }
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        val current = _uiState.value
+        if (current.isCheckingUpdate) return
+        val now = System.currentTimeMillis()
+        if (!manual) {
+            if (!current.config.autoCheckUpdate) return
+            if (now - current.config.lastUpdateCheckMs < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingUpdate = true) }
+            try {
+                val result = UpdateChecker.checkLatestRelease(currentVersion = BuildConfig.VERSION_NAME)
+                val ctx = getApplication<Application>()
+                val saved = withContext(Dispatchers.IO) {
+                    PolicyStore.saveConfig(ctx, _uiState.value.config.copy(lastUpdateCheckMs = System.currentTimeMillis()))
+                }
+                _uiState.update { it.copy(config = saved) }
+                result.onSuccess { release ->
+                    when {
+                        release == null -> {
+                            if (manual) {
+                                _uiState.update {
+                                    it.copy(snackbarMessage = "当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                                }
+                            }
+                        }
+                        !manual && release.tagName == saved.ignoredUpdateTag -> Unit
+                        else -> _uiState.update { it.copy(availableUpdate = release) }
+                    }
+                }.onFailure { err ->
+                    if (manual) {
+                        val reason = err.message?.takeIf { it.isNotBlank() && it.any { ch -> ch.code in 0x4E00..0x9FFF } }
+                            ?: "请检查网络连接"
+                        _uiState.update { it.copy(snackbarMessage = "检查更新失败：$reason") }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isCheckingUpdate = false) }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { it.copy(availableUpdate = null) }
+    }
+
+    fun ignoreUpdateVersion(tagName: String) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val saved = withContext(Dispatchers.IO) {
+                PolicyStore.saveConfig(ctx, _uiState.value.config.copy(ignoredUpdateTag = tagName))
+            }
+            _uiState.update {
+                it.copy(
+                    config = saved,
+                    availableUpdate = null,
+                    snackbarMessage = "已忽略版本 $tagName 的提醒"
+                )
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(release: ReleaseInfo) {
+        if (_uiState.value.updateDownloadProgress != null) return
+        val url = release.apkDownloadUrl
+        if (url.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(snackbarMessage = "该版本未附带直链 APK，请点「浏览器打开」前往 Release 下载")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(updateDownloadProgress = 0f) }
+            try {
+                val ctx = getApplication<Application>()
+                val fileResult = UpdateChecker.downloadApk(
+                    context = ctx,
+                    downloadUrl = url,
+                    fileName = release.apkFileName ?: "PermGuard-${release.tagName}.apk",
+                    onProgress = { progress ->
+                        _uiState.update { it.copy(updateDownloadProgress = progress) }
+                    }
+                )
+                fileResult.onSuccess { apkFile ->
+                    val launched = runCatching {
+                        UpdateChecker.launchApkInstaller(ctx, apkFile)
+                    }.getOrDefault(false)
+                    _uiState.update {
+                        it.copy(
+                            snackbarMessage = if (launched) {
+                                "下载完成，已打开系统安装界面"
+                            } else {
+                                "请先允许「安装未知应用」权限，授权后再次点击即可安装"
+                            }
+                        )
+                    }
+                }.onFailure { err ->
+                    val reason = err.message?.takeIf { it.isNotBlank() && it.any { ch -> ch.code in 0x4E00..0x9FFF } }
+                        ?: "网络异常"
+                    _uiState.update {
+                        it.copy(snackbarMessage = "下载失败：$reason，可改点「浏览器打开」")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(updateDownloadProgress = null) }
             }
         }
     }

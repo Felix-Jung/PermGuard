@@ -3,6 +3,8 @@ package com.permguard.app.ui
 import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -20,6 +22,8 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,18 +33,29 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.draw.clip
+import com.permguard.app.BuildConfig
+import com.permguard.app.data.ReleaseInfo
+import com.permguard.app.data.UpdateChecker
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -488,7 +503,9 @@ private fun PermGuardApp(
                                     onSetWhitelistPackages = { vm.setWhitelistPackages(it) },
                                     onSetStatsRetentionDays = { vm.setStatsRetentionDays(it) },
                                     onClearAllStatsAndLogs = { vm.clearAllStatsAndLogs() },
-                                    onResetAllRules = { vm.resetAllRules() }
+                                    onResetAllRules = { vm.resetAllRules() },
+                                    onToggleAutoCheckUpdate = { vm.setAutoCheckUpdate(it) },
+                                    onCheckUpdateNow = { vm.checkForUpdates(manual = true) }
                                 )
                             }
                         }
@@ -541,6 +558,23 @@ private fun PermGuardApp(
         )
     }
 
+    state.availableUpdate?.let { release ->
+        val ctx = LocalContext.current
+        UpdateAvailableDialog(
+            release = release,
+            downloadProgress = state.updateDownloadProgress,
+            onDownloadAndInstall = { vm.downloadAndInstallUpdate(release) },
+            onOpenInBrowser = {
+                val targetUrl = release.apkDownloadUrl ?: release.htmlUrl
+                runCatching {
+                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                }
+            },
+            onIgnoreVersion = { vm.ignoreUpdateVersion(release.tagName) },
+            onDismiss = { vm.dismissUpdateDialog() }
+        )
+    }
+
     if (state.busyMessage != null) {
         Dialog(
             onDismissRequest = {},
@@ -562,6 +596,156 @@ private fun PermGuardApp(
                         style = MaterialTheme.typography.bodyMedium,
                         color = PermPalette.textPrimary(isDark)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateAvailableDialog(
+    release: ReleaseInfo,
+    downloadProgress: Float?,
+    onDownloadAndInstall: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+    onIgnoreVersion: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isDark = LocalIsDarkTheme.current
+    val accent = PermPalette.accent(isDark)
+    val isDownloading = downloadProgress != null
+    val sizeText = UpdateChecker.formatFileSize(release.apkSizeBytes)
+
+    Dialog(onDismissRequest = { if (!isDownloading) onDismiss() }) {
+        BentoCard(contentPadding = PaddingValues(20.dp)) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TintedIconBox(
+                        icon = PermIcons.Import,
+                        tint = accent,
+                        bg = PermPalette.accentSoft(isDark),
+                        size = 40.dp,
+                        cornerRadius = 12.dp
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = "发现新版本 ${release.tagName}",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = PermPalette.textPrimary(isDark)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SoftPill(
+                                text = "当前 v${BuildConfig.VERSION_NAME}",
+                                bg = PermPalette.cardHigh(isDark),
+                                textColor = PermPalette.textSecondary(isDark)
+                            )
+                            if (sizeText.isNotEmpty()) {
+                                SoftPill(
+                                    text = sizeText,
+                                    bg = PermPalette.successContainer(isDark),
+                                    textColor = PermPalette.successText(isDark)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (release.releaseNotes.isNotBlank()) {
+                    InsetTile(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp),
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text(
+                            text = release.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PermPalette.textSecondary(isDark),
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp)
+                        )
+                    }
+                }
+
+                if (downloadProgress != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "正在下载安装包…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = "${(downloadProgress * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = accent
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { downloadProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = accent,
+                            trackColor = PermPalette.cardHigh(isDark)
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = onDownloadAndInstall,
+                        enabled = !isDownloading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PermPalette.primaryCtaBg(isDark),
+                            contentColor = PermPalette.primaryCtaText(isDark)
+                        ),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                    ) {
+                        Icon(
+                            imageVector = PermIcons.Import,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isDownloading) "下载中…" else "立即下载并安装",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = onOpenInBrowser, enabled = !isDownloading) {
+                            Text("浏览器打开", color = PermPalette.textSecondary(isDark))
+                        }
+                        Row {
+                            TextButton(onClick = onIgnoreVersion, enabled = !isDownloading) {
+                                Text("忽略此版", color = PermPalette.mutedText(isDark))
+                            }
+                            TextButton(onClick = onDismiss, enabled = !isDownloading) {
+                                Text("稍后", color = PermPalette.textSecondary(isDark))
+                            }
+                        }
+                    }
                 }
             }
         }

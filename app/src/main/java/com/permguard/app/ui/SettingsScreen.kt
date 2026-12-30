@@ -38,6 +38,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import com.permguard.app.BuildConfig
 import com.permguard.app.data.PlaceNameResolver
 import com.permguard.app.data.UndoEntry
+import com.permguard.app.data.UpdateChecker
 import com.permguard.app.model.InstalledAppInfo
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermMode
@@ -114,7 +118,9 @@ fun SettingsScreen(
     onSetWhitelistPackages: (Set<String>) -> Unit = {},
     onSetStatsRetentionDays: (Int) -> Unit = {},
     onClearAllStatsAndLogs: () -> Unit = {},
-    onResetAllRules: () -> Unit = {}
+    onResetAllRules: () -> Unit = {},
+    onToggleAutoCheckUpdate: (Boolean) -> Unit = {},
+    onCheckUpdateNow: () -> Unit = {}
 ) {
     val isDark = LocalIsDarkTheme.current
     val accent = PermPalette.accent(isDark)
@@ -698,7 +704,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. 关于 PermGuard
+            // 5. 关于与更新
             item(key = "settings_about") {
                 BentoCard(contentPadding = PaddingValues(16.dp)) {
                     Row(
@@ -733,10 +739,101 @@ fun SettingsScreen(
                                 )
                             }
                             Text(
-                                text = "本地开源架构 · 零广告零推送",
+                                text = "本地开源架构 · 零广告零追踪",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = PermPalette.textSecondary(isDark)
                             )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    SettingsBentoRow(
+                        icon = PermIcons.Refresh,
+                        iconTint = accent,
+                        iconBg = PermPalette.accentSoft(isDark),
+                        title = "启动时自动检测更新",
+                        subtitle = "每 12 小时静默检查 GitHub Releases 新版本",
+                        trailing = {
+                            IndigoSwitch(
+                                checked = state.config.autoCheckUpdate,
+                                onCheckedChange = onToggleAutoCheckUpdate
+                            )
+                        },
+                        onClick = { onToggleAutoCheckUpdate(!state.config.autoCheckUpdate) }
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onCheckUpdateNow,
+                            enabled = !state.isCheckingUpdate,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PermPalette.primaryCtaBg(isDark),
+                                contentColor = PermPalette.primaryCtaText(isDark)
+                            ),
+                            elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                        ) {
+                            if (state.isCheckingUpdate) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = PermPalette.primaryCtaText(isDark)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = PermIcons.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (state.isCheckingUpdate) "检查中…" else "检查更新",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+
+                        InsetTile(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp),
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.REPO_URL))
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = PermIcons.Share,
+                                    contentDescription = null,
+                                    tint = PermPalette.textPrimary(isDark),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "GitHub 仓库",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = PermPalette.textPrimary(isDark),
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
 
@@ -747,7 +844,7 @@ fun SettingsScreen(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Text(
-                            text = "所有权限规则、统计与日志均仅保存在本机，不上传任何云端数据。",
+                            text = "所有权限规则、统计与日志均仅保存在本机；检查更新仅请求 GitHub Releases 版本信息。",
                             style = MaterialTheme.typography.bodySmall,
                             color = PermPalette.textSecondary(isDark)
                         )

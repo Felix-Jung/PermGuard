@@ -1,6 +1,7 @@
 package com.permguard.app
 
 import com.permguard.app.data.ActivityStatsStore
+import com.permguard.app.data.UpdateChecker
 import com.permguard.app.data.AttentionKind
 import com.permguard.app.data.PlaceNameResolver
 import com.permguard.app.data.PolicyStore
@@ -992,5 +993,44 @@ class PermGuardUnitTest {
             retentionDays = 1
         )
         assertEquals(2, stateClamped.daily.size)
+    }
+
+    @Test
+    fun updateChecker_semverComparisonAndReleaseParsing() {
+        assertTrue(UpdateChecker.isNewerVersion("v1.0.1", "1.0.0"))
+        assertTrue(UpdateChecker.isNewerVersion("1.2.0", "1.1.9"))
+        assertTrue(UpdateChecker.isNewerVersion("v2.0", "1.9.9"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.1.0", "1.1.0-beta.1"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.0.0", "1.0.0"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.0.0-beta.1", "1.0.0"))
+        assertFalse(UpdateChecker.isNewerVersion("v0.9.9", "1.0.0"))
+        assertFalse(UpdateChecker.isNewerVersion("invalid", "1.0.0"))
+
+        val sampleJson = """
+            {
+              "tag_name": "v1.2.0",
+              "name": "PermGuard v1.2.0",
+              "body": "- 修复问题\n- 优化性能",
+              "html_url": "https://github.com/Felix-Jung/PermGuard/releases/tag/v1.2.0",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "browser_download_url": "https://example.com/checksums.txt",
+                  "size": 128
+                },
+                {
+                  "name": "PermGuard-v1.2.0.apk",
+                  "browser_download_url": "https://example.com/PermGuard-v1.2.0.apk",
+                  "size": 3670016
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = UpdateChecker.parseLatestReleaseJson(sampleJson).getOrThrow()
+        assertEquals("v1.2.0", parsed.tagName)
+        assertEquals("PermGuard-v1.2.0.apk", parsed.apkFileName)
+        assertEquals("https://example.com/PermGuard-v1.2.0.apk", parsed.apkDownloadUrl)
+        assertEquals(3670016L, parsed.apkSizeBytes)
+        assertEquals("3.50 MB", UpdateChecker.formatFileSize(parsed.apkSizeBytes))
     }
 }
