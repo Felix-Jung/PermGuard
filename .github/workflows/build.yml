@@ -7,6 +7,16 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：手动发布版本号（如 v1.0.1；留空仅构建）"
+        required: false
+        type: string
+      prerelease:
+        description: "标记为预发布（Pre-release）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -52,10 +62,10 @@ jobs:
             echo "Release signing secrets not set; Gradle will fall back to debug keystore."
           fi
 
-      - name: Run unit tests and assemble release APK
+      - name: Run unit tests, lint, and assemble release APK
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          ./gradlew :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -72,7 +82,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -80,6 +90,26 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "无效的版本标签：$TAG（示例：v1.0.1）" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download APK artifact
         uses: actions/download-artifact@v4
@@ -87,14 +117,31 @@ jobs:
           name: PermGuard-release-apk
           path: dist
 
-      - name: Rename APK and create GitHub Release
+      - name: Package APK and SHA-256 checksum
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          ASSET="PermGuard-${TAG}-release.apk"
+          mv dist/app-release.apk "dist/${ASSET}"
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          echo "apk_path=dist/${ASSET}" >> "$GITHUB_ENV"
+          echo "sha_path=dist/${ASSET}.sha256" >> "$GITHUB_ENV"
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          ASSET="dist/PermGuard-${TAG}.apk"
-          mv dist/app-release.apk "$ASSET"
-          gh release create "$TAG" "$ASSET" \
-            --title "PermGuard ${TAG}" \
-            --generate-notes \
-            --verify-tag
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$apk_path" "$sha_path" --clobber
+          else
+            EXTRA_FLAGS=()
+            if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$TAG" == *-* ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$apk_path" "$sha_path" \
+              --title "PermGuard ${TAG}" \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi
