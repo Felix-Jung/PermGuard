@@ -249,7 +249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val capabilities = PrivilegedShell.probeCapabilities(prefMode, hookStatus.active)
             val xposedScope = if (capabilities.backend == ActiveBackend.ROOT) {
-                XposedScopeController.readScope()
+                XposedScopeController.readScope(ctx)
             } else {
                 XposedScopeStatus()
             }
@@ -400,7 +400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 if (next.backend == ActiveBackend.ROOT) {
-                    val refreshedScope = XposedScopeController.readScope()
+                    val refreshedScope = XposedScopeController.readScope(getApplication())
                     if (refreshedScope != _uiState.value.xposedScope) {
                         _uiState.update { it.copy(xposedScope = refreshedScope) }
                     }

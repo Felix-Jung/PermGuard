@@ -6,7 +6,9 @@ import com.permguard.app.noir.DomainClass
 import com.permguard.app.noir.Domains
 import com.permguard.app.noir.Rules
 import com.permguard.app.noir.Urls
+import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.root.XposedScopeController
+import com.permguard.app.root.XposedScopeStatus
 import com.permguard.app.data.HookEventArchive
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.Category
@@ -1137,6 +1139,13 @@ class PermGuardUnitTest {
             "/data/adb/lspd/cli scope add com.permguard.app com.tencent.mm/0 && (am force-stop com.tencent.mm 2>/dev/null || true)",
             cmd
         )
+
+        val unknown = XposedScopeStatus(canInspect = false, cliAvailable = false, packages = emptySet())
+        assertEquals(ScopeCheckState.UNKNOWN, unknown.stateFor("com.tencent.mm"))
+
+        val inspected = XposedScopeStatus(canInspect = true, cliAvailable = false, packages = setOf("com.tencent.mm"))
+        assertEquals(ScopeCheckState.IN_SCOPE, inspected.stateFor("com.tencent.mm"))
+        assertEquals(ScopeCheckState.MISSING, inspected.stateFor("com.other.app"))
     }
 
     private fun audit(pkg: String, score: Int, hosts: List<String>, lastUpdate: Long = 1L) = AppAuditResult(

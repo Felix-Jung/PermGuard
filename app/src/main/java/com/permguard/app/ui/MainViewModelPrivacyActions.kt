@@ -43,6 +43,7 @@ import com.permguard.app.root.PrivilegeMode
 import com.permguard.app.root.PrivilegedShell
 import com.permguard.app.root.RootShell
 import com.permguard.app.root.SystemBridgeReader
+import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.root.XposedScopeController
 import com.permguard.app.root.XposedScopeStatus
 import com.permguard.app.xposed.SystemPolicyEngine
@@ -225,12 +226,15 @@ fun MainViewModel.scanAppPrivacyAudit(pkg: String) {
 }
 
 fun MainViewModel.toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
-    val inScope = _uiState.value.xposedScope.contains(pkg)
+    val scopeState = _uiState.value.xposedScope.stateFor(pkg)
     val msg = when {
         !enabled -> "已关闭追踪域名拦截"
-        inScope -> "已开启追踪域名拦截（作用域已就绪，重启目标应用即生效）"
-        _uiState.value.xposedScope.cliAvailable -> "规则已保存，但该应用未勾作用域（点下方按钮一键加入）"
-        else -> "规则已保存；需在 LSPosed/Vector 勾选该应用并重启后才会真正生效"
+        scopeState == ScopeCheckState.IN_SCOPE -> "已开启追踪域名拦截（作用域已就绪，重启目标应用即生效）"
+        scopeState == ScopeCheckState.MISSING && _uiState.value.xposedScope.cliAvailable ->
+            "规则已保存，但该应用未勾作用域（点下方按钮一键加入）"
+        scopeState == ScopeCheckState.MISSING ->
+            "规则已保存；尚未在 LSPosed 勾选该应用，请前往勾选并重启目标应用"
+        else -> "已开启追踪域名拦截（请确认已在 LSPosed 勾选该应用并重启）"
     }
     updateTrackerConfig(
         transform = { cfg ->
@@ -246,7 +250,7 @@ fun MainViewModel.toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
 fun MainViewModel.addAppsToXposedScope(pkgs: Collection<String>) {
     viewModelScope.launch {
         val result = XposedScopeController.addPackagesToScope(pkgs, forceStop = true)
-        val refreshed = XposedScopeController.readScope()
+        val refreshed = XposedScopeController.readScope(getApplication())
         _uiState.update { state ->
             val msg = result.fold(
                 onSuccess = { count -> "已将 $count 款应用加入作用域并重启，下次打开即生效" },
@@ -437,15 +441,16 @@ fun MainViewModel.applyNoirBatchBlockTrackers(results: List<AppAuditResult>) {
         // Rules only take effect inside apps that are in the LSPosed/Vector scope:
         // auto-add the missing ones (without force-stopping running apps).
         val scope = _uiState.value.xposedScope
-        val missing = touched.filterNot { scope.contains(it) }
+        val missing = if (scope.canInspect) touched.filterNot { scope.contains(it) } else emptyList()
         var addedToScope = 0
         var refreshedScope = scope
         if (missing.isNotEmpty() && scope.cliAvailable) {
             XposedScopeController.addPackagesToScope(missing, forceStop = false)
                 .onSuccess { addedToScope = it }
-            refreshedScope = XposedScopeController.readScope()
+            refreshedScope = XposedScopeController.readScope(ctx)
         }
         val msg = when {
+            !scope.canInspect -> "已为 ${touched.size} 款应用启用追踪域名黑洞（请确认已在 LSPosed 勾选目标应用）"
             missing.isEmpty() -> "已为 ${touched.size} 款应用启用追踪域名黑洞（作用域均已就绪）"
             addedToScope > 0 -> "已为 ${touched.size} 款应用启用黑洞，并自动加入 $addedToScope 款应用的作用域（下次启动这些应用时生效）"
             else -> "已为 ${touched.size} 款应用保存规则；其中 ${missing.size} 款需在 LSPosed/Vector 勾选作用域后生效"

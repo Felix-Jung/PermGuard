@@ -73,6 +73,7 @@ import com.permguard.app.model.AppPermState
 import com.permguard.app.model.InstalledAppInfo
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.RiskThresholds
+import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermCategory
 import com.permguard.app.model.PermConfig
@@ -294,7 +295,7 @@ internal fun PrivacyAuditSheet(
     audit: AppAuditResult?,
     isScanning: Boolean,
     isEnabled: Boolean,
-    isInScope: Boolean,
+    scopeState: ScopeCheckState,
     scopeCliAvailable: Boolean,
     blockedDomains: Set<String>,
     allowedDomains: Set<String>,
@@ -372,12 +373,13 @@ internal fun PrivacyAuditSheet(
                             )
                             Text(
                                 text = when {
-                                    isEnabled && isInScope -> "已加入 LSPosed/Vector 作用域（重启目标应用后生效）"
-                                    isEnabled -> "规则已保存，但尚未加入作用域，当前暂未生效"
+                                    isEnabled && scopeState == ScopeCheckState.IN_SCOPE -> "已加入 LSPosed/Vector 作用域（重启目标应用后生效）"
+                                    isEnabled && scopeState == ScopeCheckState.MISSING -> "规则已保存，但尚未加入作用域，当前暂未生效"
+                                    isEnabled -> "规则已启用（请确认已在 LSPosed 勾选此应用并重启目标应用）"
                                     else -> "拦截命中的 DNS / HTTP / Socket / OkHttp 请求"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (isEnabled && !isInScope) PermPalette.warningText(isDark) else PermPalette.textSecondary(isDark)
+                                color = if (isEnabled && scopeState == ScopeCheckState.MISSING) PermPalette.warningText(isDark) else PermPalette.textSecondary(isDark)
                             )
                         }
                         IndigoSwitch(
@@ -385,7 +387,7 @@ internal fun PrivacyAuditSheet(
                             onCheckedChange = onToggleEnabled
                         )
                     }
-                    if (isEnabled && !isInScope) {
+                    if (isEnabled && scopeState == ScopeCheckState.MISSING) {
                         Spacer(Modifier.height(10.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),

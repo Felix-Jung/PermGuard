@@ -53,6 +53,7 @@ import com.permguard.app.model.PermCatalog
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.RiskThresholds
 import com.permguard.app.noir.ScanSummary
+import com.permguard.app.root.ScopeCheckState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -90,9 +91,13 @@ fun NoirScanScreen(
         }
     }
     val missingScopePkgs = remember(state.config.trackerBlockEnabledPackages, state.config.trackerBlockedDomains, state.xposedScope) {
-        state.config.trackerBlockEnabledPackages
-            .filter { state.config.trackerBlockedDomains[it].orEmpty().isNotEmpty() && !state.xposedScope.contains(it) }
-            .sorted()
+        if (!state.xposedScope.canInspect) {
+            emptyList()
+        } else {
+            state.config.trackerBlockEnabledPackages
+                .filter { state.config.trackerBlockedDomains[it].orEmpty().isNotEmpty() && !state.xposedScope.contains(it) }
+                .sorted()
+        }
     }
     val staleApps = remember(state.apps, summary?.scannedAtMillis) {
         val scannedAt = summary?.scannedAtMillis ?: return@remember emptyList()
@@ -577,11 +582,23 @@ fun NoirScanScreen(
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (isBlocked) {
-                                        val inScope = state.xposedScope.contains(audit.pkg)
+                                        val scopeState = state.xposedScope.stateFor(audit.pkg)
                                         SoftPill(
-                                            text = if (inScope) "已生效" else "未勾作用域",
-                                            bg = if (inScope) PermPalette.successContainer(isDark) else PermPalette.warningContainer(isDark),
-                                            textColor = if (inScope) PermPalette.successText(isDark) else PermPalette.warningText(isDark)
+                                            text = when (scopeState) {
+                                                ScopeCheckState.IN_SCOPE -> "已生效"
+                                                ScopeCheckState.MISSING -> "未勾作用域"
+                                                ScopeCheckState.UNKNOWN -> "已启用"
+                                            },
+                                            bg = when (scopeState) {
+                                                ScopeCheckState.IN_SCOPE -> PermPalette.successContainer(isDark)
+                                                ScopeCheckState.MISSING -> PermPalette.warningContainer(isDark)
+                                                ScopeCheckState.UNKNOWN -> PermPalette.accentSoft(isDark)
+                                            },
+                                            textColor = when (scopeState) {
+                                                ScopeCheckState.IN_SCOPE -> PermPalette.successText(isDark)
+                                                ScopeCheckState.MISSING -> PermPalette.warningText(isDark)
+                                                ScopeCheckState.UNKNOWN -> accent
+                                            }
                                         )
                                     }
                                 }

@@ -73,6 +73,7 @@ import com.permguard.app.model.AppPermState
 import com.permguard.app.model.InstalledAppInfo
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.RiskThresholds
+import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermCategory
 import com.permguard.app.model.PermConfig
@@ -146,7 +147,7 @@ fun AppDetailScreen(
     val trackerBlockedSet = config.trackerBlockedDomains[pkg].orEmpty()
     val trackerAllowedSet = config.trackerAllowedDomains[pkg].orEmpty()
     val isTrackerBlockEnabled = pkg in config.trackerBlockEnabledPackages && trackerBlockedSet.isNotEmpty()
-    val isInXposedScope = xposedScope.contains(pkg)
+    val xposedScopeState = xposedScope.stateFor(pkg)
     var detailTab by remember(pkg) { mutableIntStateOf(0) } // 0: 权限控制, 1: 行为统计
     var trendBlockedOnly by remember(pkg) { mutableStateOf(false) }
     var statsSubTab by remember(pkg) { mutableIntStateOf(0) } // 0: 分类, 1: 时间线
@@ -692,9 +693,21 @@ fun AppDetailScreen(
                                         )
                                         if (isTrackerBlockEnabled) {
                                             SoftPill(
-                                                text = if (isInXposedScope) "已生效 ${trackerBlockedSet.size}" else "未勾作用域",
-                                                bg = if (isInXposedScope) PermPalette.successContainer(isDark) else PermPalette.warningContainer(isDark),
-                                                textColor = if (isInXposedScope) PermPalette.successText(isDark) else PermPalette.warningText(isDark)
+                                                text = when (xposedScopeState) {
+                                                    ScopeCheckState.IN_SCOPE -> "已生效 ${trackerBlockedSet.size}"
+                                                    ScopeCheckState.MISSING -> "未勾作用域"
+                                                    ScopeCheckState.UNKNOWN -> "已启用 ${trackerBlockedSet.size}"
+                                                },
+                                                bg = when (xposedScopeState) {
+                                                    ScopeCheckState.IN_SCOPE -> PermPalette.successContainer(isDark)
+                                                    ScopeCheckState.MISSING -> PermPalette.warningContainer(isDark)
+                                                    ScopeCheckState.UNKNOWN -> PermPalette.accentSoft(isDark)
+                                                },
+                                                textColor = when (xposedScopeState) {
+                                                    ScopeCheckState.IN_SCOPE -> PermPalette.successText(isDark)
+                                                    ScopeCheckState.MISSING -> PermPalette.warningText(isDark)
+                                                    ScopeCheckState.UNKNOWN -> accent
+                                                }
                                             )
                                         } else if (appAudit != null) {
                                             val isHigh = appAudit.score >= RiskThresholds.HIGH_RISK_SCORE
@@ -1584,7 +1597,7 @@ fun AppDetailScreen(
             audit = appAudit,
             isScanning = isScanningAudit,
             isEnabled = isTrackerBlockEnabled,
-            isInScope = isInXposedScope,
+            scopeState = xposedScopeState,
             scopeCliAvailable = xposedScope.cliAvailable,
             blockedDomains = trackerBlockedSet,
             allowedDomains = trackerAllowedSet,
