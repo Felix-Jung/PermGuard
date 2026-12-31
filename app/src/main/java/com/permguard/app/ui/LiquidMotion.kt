@@ -683,7 +683,7 @@ fun SiblingLiquidBottomBar(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp)
+            .padding(horizontal = if (items.size >= 6) 10.dp else 16.dp)
             .padding(bottom = 10.dp),
         contentAlignment = Alignment.Center
     ) {

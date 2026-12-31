@@ -287,7 +287,7 @@ private fun PermGuardApp(
     val isDark = LocalIsDarkTheme.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 5 })
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 6 })
     var logFilterPkg by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     var hasCompletedInitialLoad by remember { mutableStateOf(false) }
@@ -315,15 +315,16 @@ private fun PermGuardApp(
     }
 
     LaunchedEffect(pagerState.settledPage) {
-        if (pagerState.settledPage == 3) {
+        if (pagerState.settledPage == 4) {
             vm.refreshLogs()
         }
     }
 
-    val navItems = remember(state.blockedEventCount) {
+    val navItems = remember(state.blockedEventCount, state.noirSummary?.highRiskCount) {
         listOf(
             NavDockItem(label = "概览", icon = PermIcons.ShieldCheck),
             NavDockItem(label = "应用", icon = PermIcons.AppGrid),
+            NavDockItem(label = "扫描", icon = PermIcons.Search),
             NavDockItem(label = "模板", icon = PermIcons.Layers),
             NavDockItem(
                 label = "记录",
@@ -398,7 +399,7 @@ private fun PermGuardApp(
                     onViewAppLogs = {
                         logFilterPkg = detailPkg
                         vm.closeAppDetail()
-                        scope.launch { pagerState.scrollToPage(3) }
+                        scope.launch { pagerState.scrollToPage(4) }
                         vm.refreshLogs()
                     }
                 )
@@ -420,7 +421,7 @@ private fun PermGuardApp(
                     ) {
                         HorizontalPager(
                             state = pagerState,
-                            beyondViewportPageCount = 4,
+                            beyondViewportPageCount = 5,
                             modifier = Modifier.fillMaxSize()
                         ) { page ->
                             when (page) {
@@ -448,11 +449,11 @@ private fun PermGuardApp(
                                     onImportJson = { vm.importConfigJson(it) },
                                     onGoApps = { scope.launch { pagerState.animateScrollToPage(1) } },
                                     onGoLogs = {
-                                        scope.launch { pagerState.animateScrollToPage(3) }
+                                        scope.launch { pagerState.animateScrollToPage(4) }
                                         vm.refreshLogs()
                                     },
                                     onOpenApp = { vm.openAppDetail(it) },
-                                    onOpenGlobalNoir = { vm.openGlobalNoirScan() }
+                                    onOpenGlobalNoir = { scope.launch { pagerState.animateScrollToPage(2) } }
                                 )
 
                                 1 -> AppsScreen(
@@ -462,10 +463,17 @@ private fun PermGuardApp(
                                     onSetPermForApp = { pkg, spec, mode -> vm.setPermissionMode(pkg, spec, mode) },
                                     onApplyOpToApps = { spec, mode, pkgs -> vm.applyOpModeToApps(spec, mode, pkgs) },
                                     onRefresh = { vm.refreshAll() },
-                                    onOpenGlobalNoir = { vm.openGlobalNoirScan() }
+                                    onOpenGlobalNoir = { scope.launch { pagerState.animateScrollToPage(2) } }
                                 )
 
-                                2 -> TemplatesScreen(
+                                2 -> NoirScanScreen(
+                                    state = state,
+                                    onStartScan = { vm.startGlobalPrivacyScan() },
+                                    onBatchBlockTrackers = { apps -> vm.applyNoirBatchBlockTrackers(apps) },
+                                    onOpenApp = { vm.openAppDetail(it) }
+                                )
+
+                                3 -> TemplatesScreen(
                                     state = state,
                                     onApplyToPackages = { tpl, pkgs -> vm.applyTemplateToApps(tpl, pkgs) },
                                     onSetAsNewAppTemplate = { tplId -> vm.setAutoApplyNewApps(true, tplId) },
@@ -475,7 +483,7 @@ private fun PermGuardApp(
                                     onDeleteCustomTemplate = { vm.deleteCustomTemplate(it) }
                                 )
 
-                                3 -> LogsScreen(
+                                4 -> LogsScreen(
                                     state = state,
                                     initialPkgFilter = logFilterPkg,
                                     onClearInitialPkgFilter = { logFilterPkg = null },
@@ -486,7 +494,7 @@ private fun PermGuardApp(
                                     onSetStatsRange = { vm.setGlobalStatsRange(it) }
                                 )
 
-                                4 -> SettingsScreen(
+                                5 -> SettingsScreen(
                                     state = state,
                                     onSetThemeMode = { vm.setThemeMode(it) },
                                     onSetPrivilegeMode = { vm.setPrivilegeMode(it) },
@@ -547,7 +555,7 @@ private fun PermGuardApp(
                         items = navItems,
                         backdrop = combinedBackdrop,
                         onSelectTab = { idx ->
-                            if (idx == 3) {
+                            if (idx == 4) {
                                 vm.refreshLogs()
                             }
                         },
@@ -556,16 +564,6 @@ private fun PermGuardApp(
                 }
             }
         }
-    }
-
-    if (state.showGlobalNoirSheet) {
-        GlobalNoirScanSheet(
-            state = state,
-            onStartScan = { vm.startGlobalPrivacyScan() },
-            onBatchBlockTrackers = { apps -> vm.applyNoirBatchBlockTrackers(apps) },
-            onOpenApp = { pkg -> vm.openAppDetail(pkg) },
-            onDismiss = { vm.dismissGlobalNoirScan() }
-        )
     }
 
     if (state.showOnboardingSheet) {

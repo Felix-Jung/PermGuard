@@ -1,0 +1,529 @@
+package com.permguard.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.permguard.app.model.PermCatalog
+import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.RiskThresholds
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun NoirScanScreen(
+    state: MainUiState,
+    onStartScan: () -> Unit,
+    onBatchBlockTrackers: (List<AppAuditResult>) -> Unit,
+    onOpenApp: (String) -> Unit
+) {
+    val isDark = LocalIsDarkTheme.current
+    val accent = PermPalette.accent(isDark)
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val summary = state.noirSummary
+    val scanning = state.noirScanning
+    val progress = state.noirProgress
+
+    var query by remember { mutableStateOf("") }
+    // 0: 全部, 1: 高风险, 2: 含追踪域名, 3: 已拦截
+    var filterIdx by remember { mutableIntStateOf(0) }
+    var showDomainsExpanded by remember { mutableStateOf(false) }
+
+    val allApps = summary?.apps.orEmpty()
+    val highRiskApps = remember(allApps) { allApps.filter { it.score >= RiskThresholds.HIGH_RISK_SCORE } }
+    val trackerApps = remember(allApps) { allApps.filter { it.trackerHosts.isNotEmpty() } }
+    val blockedApps = remember(allApps, state.config.trackerBlockEnabledPackages, state.config.trackerBlockedDomains) {
+        allApps.filter {
+            it.pkg in state.config.trackerBlockEnabledPackages &&
+                state.config.trackerBlockedDomains[it.pkg].orEmpty().isNotEmpty()
+        }
+    }
+    val eligibleBatchApps = remember(trackerApps, state.config.whitelistPackages) {
+        trackerApps.filterNot {
+            PermCatalog.isFrameworkExcludedFromBulk(it.pkg) || it.pkg in state.config.whitelistPackages
+        }
+    }
+    val topSdks = remember(allApps) {
+        val counts = HashMap<String, Int>()
+        allApps.forEach { app ->
+            app.trackerSdks.forEach { sdk ->
+                counts[sdk] = (counts[sdk] ?: 0) + 1
+            }
+        }
+        counts.entries
+            .sortedByDescending { it.value }
+            .take(12)
+            .map { it.key to it.value }
+    }
+    val displayedApps = remember(allApps, highRiskApps, trackerApps, blockedApps, filterIdx, query) {
+        val base = when (filterIdx) {
+            1 -> highRiskApps
+            2 -> trackerApps
+            3 -> blockedApps
+            else -> allApps
+        }
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) base else base.filter { app ->
+            app.appName.lowercase().contains(q) ||
+                app.pkg.lowercase().contains(q) ||
+                app.trackerSdks.any { it.lowercase().contains(q) } ||
+                app.trackerHosts.any { it.lowercase().contains(q) }
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 12.dp,
+            bottom = 104.dp + navBottom
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. Page Header
+        item(key = "noir_page_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "隐私扫描",
+                        fontSize = 22.sp,
+                        lineHeight = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PermPalette.textPrimary(isDark)
+                    )
+                    Text(
+                        text = "NOIR 静态引擎 · 追踪 SDK 与域名黑洞",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PermPalette.textSecondary(isDark),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                SoftPill(
+                    text = if (scanning) "扫描中…" else if (summary == null) "开始扫描" else "重新扫描",
+                    bg = if (scanning) PermPalette.cardHigh(isDark) else accent,
+                    textColor = if (scanning) PermPalette.textSecondary(isDark) else Color.White,
+                    onClick = if (scanning) null else onStartScan
+                )
+            }
+        }
+
+        // 2. Hero Summary Card + Live Progress
+        item(key = "noir_hero_card") {
+            HeroAmbientGlowBox {
+                BentoCard(contentPadding = PaddingValues(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = when {
+                                    scanning -> "正在离线扫描全机应用"
+                                    summary != null -> "全机隐私画像已就绪"
+                                    else -> "尚未执行全机隐私扫描"
+                                },
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = when {
+                                    scanning && progress != null ->
+                                        "正在解析 ${progress.current}/${progress.total}：${progress.currentPackage}"
+                                    summary != null ->
+                                        "共检查 ${summary.totalPackagesOnDevice} 款安装包 · 筛出 ${summary.candidatePackages} 款联网敏感应用"
+                                    else ->
+                                        "本机离线解析 DEX 域名与追踪 SDK，不上传任何数据"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (scanning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.4.dp,
+                                color = accent
+                            )
+                        } else {
+                            TintedIconBox(
+                                icon = PermIcons.ShieldAlert,
+                                tint = if ((summary?.highRiskCount ?: 0) > 0) PermPalette.errorText(isDark) else accent,
+                                bg = if ((summary?.highRiskCount ?: 0) > 0) PermPalette.errorContainer(isDark) else PermPalette.accentSoft(isDark),
+                                size = 38.dp,
+                                cornerRadius = 12.dp
+                            )
+                        }
+                    }
+
+                    if (scanning && progress != null && progress.total > 0) {
+                        Spacer(Modifier.height(12.dp))
+                        LinearProgressIndicator(
+                            progress = { (progress.current.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = accent,
+                            trackColor = PermPalette.cardHigh(isDark)
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        NoirStatBox(
+                            label = "高风险应用",
+                            value = "${summary?.highRiskCount ?: 0}",
+                            color = if ((summary?.highRiskCount ?: 0) > 0) PermPalette.errorText(isDark) else PermPalette.textPrimary(isDark),
+                            modifier = Modifier.weight(1f)
+                        )
+                        NoirStatBox(
+                            label = "追踪域名",
+                            value = "${summary?.uniqueTrackerDomains?.size ?: 0}",
+                            color = if ((summary?.uniqueTrackerDomains?.size ?: 0) > 0) PermPalette.warningText(isDark) else PermPalette.textPrimary(isDark),
+                            modifier = Modifier.weight(1f)
+                        )
+                        NoirStatBox(
+                            label = "已启用黑洞",
+                            value = "${state.config.trackerBlockEnabledPackages.size}",
+                            color = if (state.config.trackerBlockEnabledPackages.isNotEmpty()) PermPalette.successText(isDark) else PermPalette.textPrimary(isDark),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    if (summary == null && !scanning) {
+                        Button(
+                            onClick = onStartScan,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PermPalette.primaryCtaBg(isDark),
+                                contentColor = PermPalette.primaryCtaText(isDark)
+                            ),
+                            elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                        ) {
+                            Icon(
+                                imageVector = PermIcons.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("立即扫描全机隐私风险", style = MaterialTheme.typography.labelLarge)
+                        }
+                    } else if (eligibleBatchApps.isNotEmpty() && !scanning) {
+                        Button(
+                            onClick = { onBatchBlockTrackers(eligibleBatchApps) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PermPalette.primaryCtaBg(isDark),
+                                contentColor = PermPalette.primaryCtaText(isDark)
+                            ),
+                            elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                        ) {
+                            Icon(
+                                imageVector = PermIcons.ShieldAlert,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "一键拦截全部追踪域名（${eligibleBatchApps.size} 款）",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Top Tracker SDKs Breakdown
+        if (topSdks.isNotEmpty()) {
+            item(key = "noir_sdks") {
+                BentoCard(contentPadding = PaddingValues(16.dp)) {
+                    Text(
+                        text = "高频追踪 / 广告 SDK",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PermPalette.textPrimary(isDark)
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "点击任一 SDK 可在下方快速筛选包含它的应用",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PermPalette.textSecondary(isDark)
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        topSdks.forEach { (sdk, count) ->
+                            val selected = query.equals(sdk, ignoreCase = true)
+                            SoftPill(
+                                text = "$sdk · $count",
+                                bg = if (selected) accent else PermPalette.warningContainer(isDark),
+                                textColor = if (selected) Color.White else PermPalette.warningText(isDark),
+                                onClick = {
+                                    query = if (selected) "" else sdk
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Collapsible Unique Tracker Domains Card
+        if (summary != null && summary.uniqueTrackerDomains.isNotEmpty()) {
+            item(key = "noir_domains") {
+                BentoCard(contentPadding = PaddingValues(16.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showDomainsExpanded = !showDomainsExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "全局追踪域名库（${summary.uniqueTrackerDomains.size}）",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = "启用实时黑洞后需在 LSPosed/Vector 按需勾选目标应用",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        SoftPill(
+                            text = if (showDomainsExpanded) "收起 ▴" else "展开 ▾",
+                            bg = PermPalette.accentSoft(isDark),
+                            textColor = accent
+                        )
+                    }
+                    if (showDomainsExpanded) {
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            summary.uniqueTrackerDomains.take(60).forEach { host ->
+                                SoftPill(
+                                    text = host,
+                                    bg = PermPalette.cardHigh(isDark),
+                                    textColor = PermPalette.textPrimary(isDark),
+                                    onClick = { query = host }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Search & Filter Chips + App Audit List
+        if (summary != null) {
+            item(key = "noir_search") {
+                CleanSearchBar(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "搜索应用名、包名、SDK 或域名"
+                )
+            }
+
+            item(key = "noir_filter_chips") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QuietChip(label = "全部 (${allApps.size})", selected = filterIdx == 0, onClick = { filterIdx = 0 })
+                    QuietChip(label = "高风险 (${highRiskApps.size})", selected = filterIdx == 1, onClick = { filterIdx = 1 })
+                    QuietChip(label = "含追踪域名 (${trackerApps.size})", selected = filterIdx == 2, onClick = { filterIdx = 2 })
+                    QuietChip(label = "已拦截 (${blockedApps.size})", selected = filterIdx == 3, onClick = { filterIdx = 3 })
+                }
+            }
+
+            if (displayedApps.isEmpty()) {
+                item(key = "noir_empty") {
+                    BentoCard(contentPadding = PaddingValues(18.dp)) {
+                        Text(
+                            text = if (scanning) "正在扫描中，结果会实时更新…" else "当前筛选或搜索下暂无匹配应用",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PermPalette.textSecondary(isDark)
+                        )
+                    }
+                }
+            } else {
+                items(displayedApps, key = { it.pkg }) { audit ->
+                    val isHigh = audit.score >= RiskThresholds.HIGH_RISK_SCORE
+                    val isMed = audit.score >= RiskThresholds.MEDIUM_RISK_SCORE
+                    val isBlocked = audit.pkg in state.config.trackerBlockEnabledPackages &&
+                        state.config.trackerBlockedDomains[audit.pkg].orEmpty().isNotEmpty()
+
+                    BentoCard(
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        onClick = { onOpenApp(audit.pkg) }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            AppIconBadge(pkg = audit.pkg, size = 40.dp)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = audit.appName,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = PermPalette.textPrimary(isDark),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isBlocked) {
+                                        SoftPill(
+                                            text = "已拦截",
+                                            bg = PermPalette.successContainer(isDark),
+                                            textColor = PermPalette.successText(isDark)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${audit.category.label} · ${audit.trackerSdks.size} SDK · ${audit.trackerHosts.size} 追踪域名",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PermPalette.textSecondary(isDark),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            SoftPill(
+                                text = "${audit.score}分",
+                                bg = when {
+                                    isHigh -> PermPalette.errorContainer(isDark)
+                                    isMed -> PermPalette.warningContainer(isDark)
+                                    else -> PermPalette.successContainer(isDark)
+                                },
+                                textColor = when {
+                                    isHigh -> PermPalette.errorText(isDark)
+                                    isMed -> PermPalette.warningText(isDark)
+                                    else -> PermPalette.successText(isDark)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoirStatBox(
+    label: String,
+    value: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val isDark = LocalIsDarkTheme.current
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(PermPalette.cardHigh(isDark), shape)
+            .border(
+                0.8.dp,
+                if (isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.82f),
+                shape
+            )
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = value,
+            style = MonoStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+            color = color,
+            maxLines = 1
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = PermPalette.textSecondary(isDark),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
