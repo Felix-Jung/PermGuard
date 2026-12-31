@@ -77,7 +77,7 @@ fun NoirScanScreen(
     val progress = state.noirProgress
 
     var query by remember { mutableStateOf("") }
-    // 0: 全部, 1: 高风险, 2: 含追踪域名, 3: 已拦截
+    // 0: 全部, 1: 高风险, 2: 含追踪域名, 3: 系统应用, 4: 第三方, 5: 已拦截
     var filterIdx by remember { mutableIntStateOf(0) }
     var showDomainsExpanded by remember { mutableStateOf(false) }
     var showHistoryExpanded by remember { mutableStateOf(false) }
@@ -85,6 +85,8 @@ fun NoirScanScreen(
     val allApps = summary?.apps.orEmpty()
     val highRiskApps = remember(allApps) { allApps.filter { it.score >= RiskThresholds.HIGH_RISK_SCORE } }
     val trackerApps = remember(allApps) { allApps.filter { it.trackerHosts.isNotEmpty() } }
+    val systemApps = remember(allApps) { allApps.filter { it.isSystem } }
+    val thirdPartyApps = remember(allApps) { allApps.filterNot { it.isSystem } }
     val blockedApps = remember(allApps, state.config.trackerBlockEnabledPackages, state.config.trackerBlockedDomains) {
         allApps.filter {
             it.pkg in state.config.trackerBlockEnabledPackages &&
@@ -104,11 +106,6 @@ fun NoirScanScreen(
         val scannedAt = summary?.scannedAtMillis ?: return@remember emptyList()
         state.apps.filter { !it.isSystem && it.lastUpdateTime > scannedAt }
     }
-    val eligibleBatchApps = remember(trackerApps, state.config.whitelistPackages) {
-        trackerApps.filterNot {
-            PermCatalog.isFrameworkExcludedFromBulk(it.pkg) || it.pkg in state.config.whitelistPackages
-        }
-    }
     val topSdks = remember(allApps) {
         val counts = HashMap<String, Int>()
         allApps.forEach { app ->
@@ -121,11 +118,13 @@ fun NoirScanScreen(
             .take(12)
             .map { it.key to it.value }
     }
-    val displayedApps = remember(allApps, highRiskApps, trackerApps, blockedApps, filterIdx, query) {
+    val displayedApps = remember(allApps, highRiskApps, trackerApps, systemApps, thirdPartyApps, blockedApps, filterIdx, query) {
         val base = when (filterIdx) {
             1 -> highRiskApps
             2 -> trackerApps
-            3 -> blockedApps
+            3 -> systemApps
+            4 -> thirdPartyApps
+            5 -> blockedApps
             else -> allApps
         }
         val q = query.trim().lowercase()
@@ -134,6 +133,12 @@ fun NoirScanScreen(
                 app.pkg.lowercase().contains(q) ||
                 app.trackerSdks.any { it.lowercase().contains(q) } ||
                 app.trackerHosts.any { it.lowercase().contains(q) }
+        }
+    }
+    val eligibleBatchApps = remember(displayedApps, trackerApps, filterIdx, query, state.config.whitelistPackages) {
+        val source = if (filterIdx == 0 && query.isBlank()) trackerApps else displayedApps.filter { it.trackerHosts.isNotEmpty() }
+        source.filterNot {
+            PermCatalog.isFrameworkExcludedFromBulk(it.pkg) || it.pkg in state.config.whitelistPackages
         }
     }
 
@@ -327,6 +332,13 @@ fun NoirScanScreen(
                             Text("立即扫描全机隐私风险", style = MaterialTheme.typography.labelLarge)
                         }
                     } else if (eligibleBatchApps.isNotEmpty() && !scanning) {
+                        val batchLabel = when {
+                            query.isNotBlank() -> "一键拦截当前搜索追踪域名（${eligibleBatchApps.size} 款）"
+                            filterIdx == 3 -> "一键拦截系统应用追踪域名（${eligibleBatchApps.size} 款）"
+                            filterIdx == 4 -> "一键拦截第三方应用追踪域名（${eligibleBatchApps.size} 款）"
+                            filterIdx == 1 -> "一键拦截高风险应用追踪域名（${eligibleBatchApps.size} 款）"
+                            else -> "一键拦截全部追踪域名（${eligibleBatchApps.size} 款）"
+                        }
                         Button(
                             onClick = { onBatchBlockTrackers(eligibleBatchApps) },
                             modifier = Modifier
@@ -346,7 +358,7 @@ fun NoirScanScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "一键拦截全部追踪域名（${eligibleBatchApps.size} 款）",
+                                text = batchLabel,
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }
@@ -619,7 +631,9 @@ fun NoirScanScreen(
                     QuietChip(label = "全部 (${allApps.size})", selected = filterIdx == 0, onClick = { filterIdx = 0 })
                     QuietChip(label = "高风险 (${highRiskApps.size})", selected = filterIdx == 1, onClick = { filterIdx = 1 })
                     QuietChip(label = "含追踪域名 (${trackerApps.size})", selected = filterIdx == 2, onClick = { filterIdx = 2 })
-                    QuietChip(label = "已拦截 (${blockedApps.size})", selected = filterIdx == 3, onClick = { filterIdx = 3 })
+                    QuietChip(label = "系统应用 (${systemApps.size})", selected = filterIdx == 3, onClick = { filterIdx = 3 })
+                    QuietChip(label = "第三方 (${thirdPartyApps.size})", selected = filterIdx == 4, onClick = { filterIdx = 4 })
+                    QuietChip(label = "已拦截 (${blockedApps.size})", selected = filterIdx == 5, onClick = { filterIdx = 5 })
                 }
             }
 
@@ -663,6 +677,13 @@ fun NoirScanScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
+                                    if (audit.isSystem) {
+                                        SoftPill(
+                                            text = "系统",
+                                            bg = PermPalette.cardHigh(isDark),
+                                            textColor = PermPalette.textSecondary(isDark)
+                                        )
+                                    }
                                     if (isBlocked) {
                                         val scopeState = state.xposedScope.stateFor(audit.pkg)
                                         SoftPill(
