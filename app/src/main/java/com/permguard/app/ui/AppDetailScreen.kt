@@ -124,6 +124,8 @@ fun AppDetailScreen(
     onRemoveTrackerBlockedDomain: (String) -> Unit = {},
     onAddTrackerAllowedDomain: (String) -> Unit = {},
     onRemoveTrackerAllowedDomain: (String) -> Unit = {},
+    xposedScope: com.permguard.app.root.XposedScopeStatus = com.permguard.app.root.XposedScopeStatus(),
+    onAddToXposedScope: () -> Unit = {},
     onViewAppLogs: () -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -144,6 +146,7 @@ fun AppDetailScreen(
     val trackerBlockedSet = config.trackerBlockedDomains[pkg].orEmpty()
     val trackerAllowedSet = config.trackerAllowedDomains[pkg].orEmpty()
     val isTrackerBlockEnabled = pkg in config.trackerBlockEnabledPackages && trackerBlockedSet.isNotEmpty()
+    val isInXposedScope = xposedScope.contains(pkg)
     var detailTab by remember(pkg) { mutableIntStateOf(0) } // 0: 权限控制, 1: 行为统计
     var trendBlockedOnly by remember(pkg) { mutableStateOf(false) }
     var statsSubTab by remember(pkg) { mutableIntStateOf(0) } // 0: 分类, 1: 时间线
@@ -689,9 +692,9 @@ fun AppDetailScreen(
                                         )
                                         if (isTrackerBlockEnabled) {
                                             SoftPill(
-                                                text = "拦截 ${trackerBlockedSet.size}",
-                                                bg = PermPalette.successContainer(isDark),
-                                                textColor = PermPalette.successText(isDark)
+                                                text = if (isInXposedScope) "已生效 ${trackerBlockedSet.size}" else "未勾作用域",
+                                                bg = if (isInXposedScope) PermPalette.successContainer(isDark) else PermPalette.warningContainer(isDark),
+                                                textColor = if (isInXposedScope) PermPalette.successText(isDark) else PermPalette.warningText(isDark)
                                             )
                                         } else if (appAudit != null) {
                                             val isHigh = appAudit.score >= RiskThresholds.HIGH_RISK_SCORE
@@ -1581,10 +1584,13 @@ fun AppDetailScreen(
             audit = appAudit,
             isScanning = isScanningAudit,
             isEnabled = isTrackerBlockEnabled,
+            isInScope = isInXposedScope,
+            scopeCliAvailable = xposedScope.cliAvailable,
             blockedDomains = trackerBlockedSet,
             allowedDomains = trackerAllowedSet,
             onRescan = onScanPrivacy,
             onToggleEnabled = onToggleTrackerBlock,
+            onAddToScope = onAddToXposedScope,
             onBlockDomains = onBlockTrackerDomains,
             onRemoveBlocked = onRemoveTrackerBlockedDomain,
             onAddAllowed = onAddTrackerAllowedDomain,
@@ -2000,10 +2006,13 @@ private fun PrivacyAuditSheet(
     audit: AppAuditResult?,
     isScanning: Boolean,
     isEnabled: Boolean,
+    isInScope: Boolean,
+    scopeCliAvailable: Boolean,
     blockedDomains: Set<String>,
     allowedDomains: Set<String>,
     onRescan: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
+    onAddToScope: () -> Unit,
     onBlockDomains: (Collection<String>) -> Unit,
     onRemoveBlocked: (String) -> Unit,
     onAddAllowed: (String) -> Unit,
@@ -2074,15 +2083,42 @@ private fun PrivacyAuditSheet(
                                 color = PermPalette.textPrimary(isDark)
                             )
                             Text(
-                                text = "拦截命中的 DNS / HTTP / Socket / OkHttp 请求；需在 LSPosed/Vector 额外勾选此应用作用域。",
+                                text = when {
+                                    isEnabled && isInScope -> "已加入 LSPosed/Vector 作用域（重启目标应用后生效）"
+                                    isEnabled -> "规则已保存，但尚未加入作用域，当前暂未生效"
+                                    else -> "拦截命中的 DNS / HTTP / Socket / OkHttp 请求"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PermPalette.textSecondary(isDark)
+                                color = if (isEnabled && !isInScope) PermPalette.warningText(isDark) else PermPalette.textSecondary(isDark)
                             )
                         }
                         IndigoSwitch(
                             checked = isEnabled,
                             onCheckedChange = onToggleEnabled
                         )
+                    }
+                    if (isEnabled && !isInScope) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (scopeCliAvailable) "点击右侧一键加入作用域并重启目标应用" else "请前往 LSPosed/Vector 手动勾选此应用并重启",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PermPalette.warningText(isDark),
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (scopeCliAvailable) {
+                                SoftPill(
+                                    text = "一键加入作用域",
+                                    bg = accent,
+                                    textColor = Color.White,
+                                    onClick = onAddToScope
+                                )
+                            }
+                        }
                     }
                 }
             }

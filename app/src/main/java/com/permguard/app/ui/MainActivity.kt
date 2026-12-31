@@ -396,6 +396,8 @@ private fun PermGuardApp(
                     onRemoveTrackerBlockedDomain = { domain -> vm.removeTrackerBlockedDomain(detailPkg, domain) },
                     onAddTrackerAllowedDomain = { domain -> vm.addTrackerAllowedDomain(detailPkg, domain) },
                     onRemoveTrackerAllowedDomain = { domain -> vm.removeTrackerAllowedDomain(detailPkg, domain) },
+                    xposedScope = state.xposedScope,
+                    onAddToXposedScope = { vm.addAppsToXposedScope(listOf(detailPkg)) },
                     onViewAppLogs = {
                         logFilterPkg = detailPkg
                         vm.closeAppDetail()
@@ -470,6 +472,7 @@ private fun PermGuardApp(
                                     state = state,
                                     onStartScan = { vm.startGlobalPrivacyScan() },
                                     onBatchBlockTrackers = { apps -> vm.applyNoirBatchBlockTrackers(apps) },
+                                    onAddAppsToScope = { pkgs -> vm.addAppsToXposedScope(pkgs) },
                                     onOpenApp = { vm.openAppDetail(it) }
                                 )
 

@@ -6,6 +6,7 @@ import com.permguard.app.noir.DomainClass
 import com.permguard.app.noir.Domains
 import com.permguard.app.noir.Rules
 import com.permguard.app.noir.Urls
+import com.permguard.app.root.XposedScopeController
 import com.permguard.app.xposed.NetworkRuleMatcher
 import com.permguard.app.data.AttentionKind
 import com.permguard.app.data.PlaceNameResolver
@@ -1076,5 +1077,38 @@ class PermGuardUnitTest {
         assertNull(NetworkRuleMatcher.findBlockingRule("api.example.com", "/login", blocked, allowed))
         assertTrue(NetworkRuleMatcher.isTrackableHostname("alog.umeng.com"))
         assertFalse(NetworkRuleMatcher.isTrackableHostname("192.168.1.5"))
+    }
+
+    @Test
+    fun xposedScopeController_parsesJsonTableAndBuildsSafeCommand() {
+        val json = """
+            {
+              "data": [
+                {"APP_PACKAGE": "system", "USER_ID": 0},
+                {"APP_PACKAGE": "com.tencent.mm", "USER_ID": 0},
+                {"APP_PACKAGE": "com.openai.chatgpt", "USER_ID": 0}
+              ],
+              "success": true
+            }
+        """.trimIndent()
+        val parsedJson = XposedScopeController.parseScopeJson(json)
+        assertEquals(setOf("com.tencent.mm", "com.openai.chatgpt"), parsedJson)
+
+        val table = """
+            APP_PACKAGE       USER_ID
+            -------------------------
+            system            0
+            com.follow.clash  0
+        """.trimIndent()
+        assertEquals(setOf("com.follow.clash"), XposedScopeController.parseScopeTable(table))
+
+        val cmd = XposedScopeController.buildAddScopeCommand(
+            listOf("com.tencent.mm", "android", "com.permguard.app", "bad pkg;rm -rf /"),
+            forceStop = true
+        )
+        assertEquals(
+            "/data/adb/lspd/cli scope add com.permguard.app com.tencent.mm/0 && (am force-stop com.tencent.mm 2>/dev/null || true)",
+            cmd
+        )
     }
 }

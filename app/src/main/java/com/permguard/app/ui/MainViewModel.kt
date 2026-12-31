@@ -42,6 +42,8 @@ import com.permguard.app.root.PrivilegeMode
 import com.permguard.app.root.PrivilegedShell
 import com.permguard.app.root.RootShell
 import com.permguard.app.root.SystemBridgeReader
+import com.permguard.app.root.XposedScopeController
+import com.permguard.app.root.XposedScopeStatus
 import com.permguard.app.xposed.SystemPolicyEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +61,7 @@ data class MainUiState(
     val isLoading: Boolean = true,
     val rootAvailable: Boolean = false,
     val hookStatus: SystemHookStatus = SystemHookStatus(),
+    val xposedScope: XposedScopeStatus = XposedScopeStatus(),
     val capabilities: CapabilitySnapshot = CapabilitySnapshot(ActiveBackend.NONE, false, false, false, false),
     val config: PermConfig = PermConfig(),
     val apps: List<InstalledAppInfo> = emptyList(),
@@ -239,6 +242,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 SystemHookStatus()
             }
             val capabilities = PrivilegedShell.probeCapabilities(prefMode, hookStatus.active)
+            val xposedScope = if (capabilities.backend == ActiveBackend.ROOT) {
+                XposedScopeController.readScope()
+            } else {
+                XposedScopeStatus()
+            }
             val events = if (capabilities.backend == ActiveBackend.ROOT) {
                 SystemBridgeReader.readRecentEvents(400)
             } else {
@@ -275,6 +283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isLoading = false,
                     rootAvailable = capabilities.backend == ActiveBackend.ROOT,
                     hookStatus = hookStatus,
+                    xposedScope = xposedScope,
                     capabilities = capabilities,
                     config = config,
                     apps = apps,
@@ -382,6 +391,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             rootAvailable = next.backend == ActiveBackend.ROOT,
                             hookStatus = hookStatus
                         )
+                    }
+                }
+                if (next.backend == ActiveBackend.ROOT) {
+                    val refreshedScope = XposedScopeController.readScope()
+                    if (refreshedScope != _uiState.value.xposedScope) {
+                        _uiState.update { it.copy(xposedScope = refreshedScope) }
                     }
                 }
                 val freshApps = loadInstalledApps(getApplication())
@@ -2017,6 +2032,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
+        val inScope = _uiState.value.xposedScope.contains(pkg)
+        val msg = when {
+            !enabled -> "已关闭追踪域名拦截"
+            inScope -> "已开启追踪域名拦截（作用域已就绪，重启目标应用即生效）"
+            _uiState.value.xposedScope.cliAvailable -> "规则已保存，但该应用未勾作用域（点下方按钮一键加入）"
+            else -> "规则已保存；需在 LSPosed/Vector 勾选该应用并重启后才会真正生效"
+        }
         updateTrackerConfig(
             transform = { cfg ->
                 val nextEnabled = cfg.trackerBlockEnabledPackages.toMutableSet().apply {
@@ -2024,8 +2046,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 cfg.copy(trackerBlockEnabledPackages = nextEnabled)
             },
-            message = if (enabled) "已开启追踪域名拦截（需在 LSPosed/Vector 勾选该应用作用域）" else "已关闭追踪域名拦截"
+            message = msg
         )
+    }
+
+    fun addAppsToXposedScope(pkgs: Collection<String>) {
+        viewModelScope.launch {
+            val result = XposedScopeController.addPackagesToScope(pkgs, forceStop = true)
+            val refreshed = XposedScopeController.readScope()
+            _uiState.update { state ->
+                val msg = result.fold(
+                    onSuccess = { count -> "已将 $count 款应用加入作用域并重启，下次打开即生效" },
+                    onFailure = { err ->
+                        val reason = err.message?.takeIf { m -> m.any { ch -> ch.code in 0x4E00..0x9FFF } }
+                            ?: "请前往 LSPosed/Vector 手动勾选"
+                        "添加作用域失败：$reason"
+                    }
+                )
+                state.copy(xposedScope = refreshed, snackbarMessage = msg)
+            }
+        }
     }
 
     fun blockTrackerDomains(pkg: String, domains: Collection<String>, enableNow: Boolean = true) {

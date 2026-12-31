@@ -57,6 +57,7 @@ fun NoirScanScreen(
     state: MainUiState,
     onStartScan: () -> Unit,
     onBatchBlockTrackers: (List<AppAuditResult>) -> Unit,
+    onAddAppsToScope: (Collection<String>) -> Unit = {},
     onOpenApp: (String) -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -79,6 +80,11 @@ fun NoirScanScreen(
             it.pkg in state.config.trackerBlockEnabledPackages &&
                 state.config.trackerBlockedDomains[it.pkg].orEmpty().isNotEmpty()
         }
+    }
+    val missingScopePkgs = remember(state.config.trackerBlockEnabledPackages, state.config.trackerBlockedDomains, state.xposedScope) {
+        state.config.trackerBlockEnabledPackages
+            .filter { state.config.trackerBlockedDomains[it].orEmpty().isNotEmpty() && !state.xposedScope.contains(it) }
+            .sorted()
     }
     val eligibleBatchApps = remember(trackerApps, state.config.whitelistPackages) {
         trackerApps.filterNot {
@@ -300,6 +306,44 @@ fun NoirScanScreen(
             }
         }
 
+        // 2b. Missing Xposed Scope Warning Banner (honest real-state feedback!)
+        if (missingScopePkgs.isNotEmpty()) {
+            item(key = "noir_missing_scope") {
+                BentoCard(contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${missingScopePkgs.size} 款已配黑洞，但未勾作用域",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = PermPalette.warningText(isDark)
+                            )
+                            Text(
+                                text = if (state.xposedScope.cliAvailable) {
+                                    "规则已保存；点右侧一键写入 Vector/LSPosed 作用域并重启目标应用即可真生效"
+                                } else {
+                                    "规则已保存；请前往 LSPosed/Vector 勾选对应应用并重启应用后生效"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark)
+                            )
+                        }
+                        if (state.xposedScope.cliAvailable) {
+                            SoftPill(
+                                text = "一键加入 (${missingScopePkgs.size})",
+                                bg = accent,
+                                textColor = Color.White,
+                                onClick = { onAddAppsToScope(missingScopePkgs) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Top Tracker SDKs Breakdown
         if (topSdks.isNotEmpty()) {
             item(key = "noir_sdks") {
@@ -455,10 +499,11 @@ fun NoirScanScreen(
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (isBlocked) {
+                                        val inScope = state.xposedScope.contains(audit.pkg)
                                         SoftPill(
-                                            text = "已拦截",
-                                            bg = PermPalette.successContainer(isDark),
-                                            textColor = PermPalette.successText(isDark)
+                                            text = if (inScope) "已生效" else "未勾作用域",
+                                            bg = if (inScope) PermPalette.successContainer(isDark) else PermPalette.warningContainer(isDark),
+                                            textColor = if (inScope) PermPalette.successText(isDark) else PermPalette.warningText(isDark)
                                         )
                                     }
                                 }
