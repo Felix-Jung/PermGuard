@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -26,14 +28,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,12 +67,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun NoirScanScreen(
     state: MainUiState,
     onStartScan: () -> Unit,
+    onCancelScan: () -> Unit = {},
     onBatchBlockTrackers: (List<AppAuditResult>) -> Unit,
+    onBatchDisableTrackers: (List<String>) -> Unit = {},
     onAddAppsToScope: (Collection<String>) -> Unit = {},
     onFullRescan: () -> Unit = {},
     onOpenApp: (String) -> Unit
@@ -75,36 +86,39 @@ fun NoirScanScreen(
     val summary = state.noirSummary
     val scanning = state.noirScanning
     val progress = state.noirProgress
+    val isBusy = state.busyMessage != null
 
     var query by remember { mutableStateOf("") }
     // 0: 全部, 1: 高风险, 2: 含追踪域名, 3: 系统应用, 4: 第三方, 5: 已拦截
     var filterIdx by remember { mutableIntStateOf(0) }
     var showDomainsExpanded by remember { mutableStateOf(false) }
+    var showAllDomains by remember { mutableStateOf(false) }
     var showHistoryExpanded by remember { mutableStateOf(false) }
+    var showBatchBlockPreview by remember { mutableStateOf(false) }
+    var showBatchDisableConfirm by remember { mutableStateOf(false) }
 
     val allApps = summary?.apps.orEmpty()
+    val activeTrackerPkgs = state.activeTrackerPackages
     val highRiskApps = remember(allApps) { allApps.filter { it.score >= RiskThresholds.HIGH_RISK_SCORE } }
     val trackerApps = remember(allApps) { allApps.filter { it.trackerHosts.isNotEmpty() } }
     val systemApps = remember(allApps) { allApps.filter { it.isSystem } }
     val thirdPartyApps = remember(allApps) { allApps.filterNot { it.isSystem } }
-    val blockedApps = remember(allApps, state.config.trackerBlockEnabledPackages, state.config.trackerBlockedDomains) {
-        allApps.filter {
-            it.pkg in state.config.trackerBlockEnabledPackages &&
-                state.config.trackerBlockedDomains[it.pkg].orEmpty().isNotEmpty()
-        }
+    val blockedApps = remember(allApps, activeTrackerPkgs) {
+        allApps.filter { it.pkg in activeTrackerPkgs }
     }
-    val missingScopePkgs = remember(state.config.trackerBlockEnabledPackages, state.config.trackerBlockedDomains, state.xposedScope) {
+    val missingScopePkgs = remember(activeTrackerPkgs, state.xposedScope) {
         if (!state.xposedScope.canInspect) {
             emptyList()
         } else {
-            state.config.trackerBlockEnabledPackages
-                .filter { state.config.trackerBlockedDomains[it].orEmpty().isNotEmpty() && !state.xposedScope.contains(it) }
+            activeTrackerPkgs
+                .filter { !state.xposedScope.contains(it) }
                 .sorted()
         }
     }
-    val staleApps = remember(state.apps, summary?.scannedAtMillis) {
+    val staleApps = remember(state.apps, allApps, summary?.scannedAtMillis) {
         val scannedAt = summary?.scannedAtMillis ?: return@remember emptyList()
-        state.apps.filter { !it.isSystem && it.lastUpdateTime > scannedAt }
+        val scannedPkgs = allApps.mapTo(HashSet()) { it.pkg }
+        state.apps.filter { it.lastUpdateTime > scannedAt && (!it.isSystem || it.pkg in scannedPkgs) }
     }
     val topSdks = remember(allApps) {
         val counts = HashMap<String, Int>()
@@ -136,9 +150,16 @@ fun NoirScanScreen(
         }
     }
     val eligibleBatchApps = remember(displayedApps, trackerApps, filterIdx, query, state.config.whitelistPackages) {
-        val source = if (filterIdx == 0 && query.isBlank()) trackerApps else displayedApps.filter { it.trackerHosts.isNotEmpty() }
-        source.filterNot {
-            PermCatalog.isFrameworkExcludedFromBulk(it.pkg) || it.pkg in state.config.whitelistPackages
+        if (filterIdx == 5) {
+            emptyList()
+        } else {
+            val allowSystem = filterIdx == 3
+            val source = if (filterIdx == 0 && query.isBlank()) trackerApps else displayedApps.filter { it.trackerHosts.isNotEmpty() }
+            source.filterNot {
+                (!allowSystem && it.isSystem) ||
+                    PermCatalog.isFrameworkExcludedFromBulk(it.pkg) ||
+                    it.pkg in state.config.whitelistPackages
+            }
         }
     }
 
@@ -178,10 +199,10 @@ fun NoirScanScreen(
                     )
                 }
                 SoftPill(
-                    text = if (scanning) "扫描中…" else if (summary == null) "开始扫描" else "增量扫描",
-                    bg = if (scanning) PermPalette.cardHigh(isDark) else accent,
-                    textColor = if (scanning) PermPalette.textSecondary(isDark) else Color.White,
-                    onClick = if (scanning) null else onStartScan
+                    text = if (scanning) "取消扫描" else if (summary == null) "开始扫描" else "增量扫描",
+                    bg = if (scanning) PermPalette.errorContainer(isDark) else accent,
+                    textColor = if (scanning) PermPalette.errorText(isDark) else Color.White,
+                    onClick = if (scanning) onCancelScan else onStartScan
                 )
             }
         }
@@ -208,8 +229,10 @@ fun NoirScanScreen(
                             )
                             Text(
                                 text = when {
-                                    scanning && progress != null ->
-                                        "正在解析 ${progress.current}/${progress.total}：${progress.currentPackage}"
+                                    scanning && progress != null -> {
+                                        val label = state.appLabels[progress.currentPackage] ?: progress.currentPackage
+                                        "正在解析 ${progress.current}/${progress.total}：$label"
+                                    }
                                     summary != null ->
                                         "上次扫描 ${formatScanTime(summary.scannedAtMillis)} · 检查 ${summary.totalPackagesOnDevice} 款安装包 · 筛出 ${summary.candidatePackages} 款联网敏感应用"
                                     else ->
@@ -271,8 +294,8 @@ fun NoirScanScreen(
                         )
                         NoirStatBox(
                             label = "已启用黑洞",
-                            value = "${state.config.trackerBlockEnabledPackages.size}",
-                            color = if (state.config.trackerBlockEnabledPackages.isNotEmpty()) PermPalette.successText(isDark) else PermPalette.textPrimary(isDark),
+                            value = "${activeTrackerPkgs.size}",
+                            color = if (activeTrackerPkgs.isNotEmpty()) PermPalette.successText(isDark) else PermPalette.textPrimary(isDark),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -331,16 +354,42 @@ fun NoirScanScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("立即扫描全机隐私风险", style = MaterialTheme.typography.labelLarge)
                         }
+                    } else if (filterIdx == 5 && displayedApps.isNotEmpty() && !scanning) {
+                        Button(
+                            onClick = { showBatchDisableConfirm = true },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PermPalette.errorContainer(isDark),
+                                contentColor = PermPalette.errorText(isDark)
+                            ),
+                            elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                        ) {
+                            Icon(
+                                imageVector = PermIcons.ShieldAlert,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "批量关闭当前黑洞（${displayedApps.size} 款）",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
                     } else if (eligibleBatchApps.isNotEmpty() && !scanning) {
                         val batchLabel = when {
-                            query.isNotBlank() -> "一键拦截当前搜索追踪域名（${eligibleBatchApps.size} 款）"
-                            filterIdx == 3 -> "一键拦截系统应用追踪域名（${eligibleBatchApps.size} 款）"
-                            filterIdx == 4 -> "一键拦截第三方应用追踪域名（${eligibleBatchApps.size} 款）"
-                            filterIdx == 1 -> "一键拦截高风险应用追踪域名（${eligibleBatchApps.size} 款）"
-                            else -> "一键拦截全部追踪域名（${eligibleBatchApps.size} 款）"
+                            query.isNotBlank() -> "预览并拦截当前追踪域名（${eligibleBatchApps.size} 款）"
+                            filterIdx == 3 -> "预览并拦截系统应用追踪域名（${eligibleBatchApps.size} 款）"
+                            filterIdx == 4 -> "预览并拦截第三方追踪域名（${eligibleBatchApps.size} 款）"
+                            filterIdx == 1 -> "预览并拦截高风险应用（${eligibleBatchApps.size} 款）"
+                            else -> "预览并拦截第三方追踪域名（${eligibleBatchApps.size} 款）"
                         }
                         Button(
-                            onClick = { onBatchBlockTrackers(eligibleBatchApps) },
+                            onClick = { showBatchBlockPreview = true },
+                            enabled = !isBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(46.dp),
@@ -593,16 +642,30 @@ fun NoirScanScreen(
                     }
                     if (showDomainsExpanded) {
                         Spacer(Modifier.height(10.dp))
+                        val visibleDomains = if (showAllDomains) {
+                            summary.uniqueTrackerDomains
+                        } else {
+                            summary.uniqueTrackerDomains.take(60)
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            summary.uniqueTrackerDomains.take(60).forEach { host ->
+                            visibleDomains.forEach { host ->
                                 SoftPill(
                                     text = host,
                                     bg = PermPalette.cardHigh(isDark),
                                     textColor = PermPalette.textPrimary(isDark),
                                     onClick = { query = host }
+                                )
+                            }
+                            val hiddenCount = summary.uniqueTrackerDomains.size - 60
+                            if (hiddenCount > 0) {
+                                SoftPill(
+                                    text = if (showAllDomains) "收起列表" else "还有 $hiddenCount 个域名（展开）",
+                                    bg = PermPalette.accentSoft(isDark),
+                                    textColor = accent,
+                                    onClick = { showAllDomains = !showAllDomains }
                                 )
                             }
                         }
@@ -685,22 +748,26 @@ fun NoirScanScreen(
                                         )
                                     }
                                     if (isBlocked) {
+                                        val canHook = state.capabilities.canUseSystemHooks
                                         val scopeState = state.xposedScope.stateFor(audit.pkg)
                                         SoftPill(
-                                            text = when (scopeState) {
-                                                ScopeCheckState.IN_SCOPE -> "已生效"
-                                                ScopeCheckState.MISSING -> "未勾作用域"
-                                                ScopeCheckState.UNKNOWN -> "已启用"
+                                            text = when {
+                                                !canHook -> "需框架"
+                                                scopeState == ScopeCheckState.IN_SCOPE -> "作用域就绪"
+                                                scopeState == ScopeCheckState.MISSING -> "未勾作用域"
+                                                else -> "已启用"
                                             },
-                                            bg = when (scopeState) {
-                                                ScopeCheckState.IN_SCOPE -> PermPalette.successContainer(isDark)
-                                                ScopeCheckState.MISSING -> PermPalette.warningContainer(isDark)
-                                                ScopeCheckState.UNKNOWN -> PermPalette.accentSoft(isDark)
+                                            bg = when {
+                                                !canHook -> PermPalette.warningContainer(isDark)
+                                                scopeState == ScopeCheckState.IN_SCOPE -> PermPalette.successContainer(isDark)
+                                                scopeState == ScopeCheckState.MISSING -> PermPalette.warningContainer(isDark)
+                                                else -> PermPalette.accentSoft(isDark)
                                             },
-                                            textColor = when (scopeState) {
-                                                ScopeCheckState.IN_SCOPE -> PermPalette.successText(isDark)
-                                                ScopeCheckState.MISSING -> PermPalette.warningText(isDark)
-                                                ScopeCheckState.UNKNOWN -> accent
+                                            textColor = when {
+                                                !canHook -> PermPalette.warningText(isDark)
+                                                scopeState == ScopeCheckState.IN_SCOPE -> PermPalette.successText(isDark)
+                                                scopeState == ScopeCheckState.MISSING -> PermPalette.warningText(isDark)
+                                                else -> accent
                                             }
                                         )
                                     }
@@ -806,6 +873,202 @@ fun NoirScanScreen(
                 }
             }
         }
+    }
+
+    if (showBatchBlockPreview && eligibleBatchApps.isNotEmpty()) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var selectedPkgs by remember(eligibleBatchApps) {
+            mutableStateOf(eligibleBatchApps.mapTo(LinkedHashSet()) { it.pkg })
+        }
+        val selectedApps = eligibleBatchApps.filter { it.pkg in selectedPkgs }
+        val totalDomains = selectedApps.sumOf { it.trackerHosts.size }
+        val includesSystem = selectedApps.any { it.isSystem }
+
+        ModalBottomSheet(
+            onDismissRequest = { showBatchBlockPreview = false },
+            sheetState = sheetState,
+            containerColor = PermPalette.glassSheet(isDark),
+            dragHandle = {
+                BottomSheetDefaults.DragHandle(color = PermPalette.textSecondary(isDark).copy(alpha = 0.35f))
+            }
+        ) {
+            EnableSheetWindowBlur()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "确认批量拦截追踪域名",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = PermPalette.textPrimary(isDark)
+                        )
+                        Text(
+                            text = "已选 ${selectedApps.size}/${eligibleBatchApps.size} 款应用（共 $totalDomains 条追踪域名），可取消勾选无需拦截的应用；操作支持在设置页一键撤销。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PermPalette.textSecondary(isDark)
+                        )
+                    }
+                    SoftPill(
+                        text = if (selectedPkgs.size == eligibleBatchApps.size) "全不选" else "全选",
+                        bg = PermPalette.cardHigh(isDark),
+                        textColor = PermPalette.textPrimary(isDark),
+                        onClick = {
+                            selectedPkgs = if (selectedPkgs.size == eligibleBatchApps.size) {
+                                LinkedHashSet()
+                            } else {
+                                eligibleBatchApps.mapTo(LinkedHashSet()) { it.pkg }
+                            }
+                        }
+                    )
+                }
+
+                if (includesSystem) {
+                    InsetTile(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
+                        Text(
+                            text = "注意：本次包含系统应用。将系统应用加入黑洞与模块作用域可能影响系统推送或云服务，请仔细核对后再确认。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PermPalette.warningText(isDark)
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(eligibleBatchApps, key = { it.pkg }) { app ->
+                        val checked = app.pkg in selectedPkgs
+                        InsetTile(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val next = LinkedHashSet(selectedPkgs)
+                                if (checked) next.remove(app.pkg) else next.add(app.pkg)
+                                selectedPkgs = next
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(if (checked) accent else Color.Transparent)
+                                        .border(
+                                            1.5.dp,
+                                            if (checked) accent else PermPalette.textSecondary(isDark).copy(alpha = 0.45f),
+                                            CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (checked) {
+                                        Icon(
+                                            imageVector = PermIcons.Check,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+                                AppIconBadge(pkg = app.pkg, size = 32.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.appName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = PermPalette.textPrimary(isDark),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${app.trackerHosts.size} 个追踪域名 · ${app.trackerSdks.size} 个 SDK",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PermPalette.textSecondary(isDark),
+                                        maxLines = 1
+                                    )
+                                }
+                                if (app.isSystem) {
+                                    SoftPill(
+                                        text = "系统",
+                                        bg = PermPalette.warningContainer(isDark),
+                                        textColor = PermPalette.warningText(isDark)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        showBatchBlockPreview = false
+                        onBatchBlockTrackers(selectedApps)
+                    },
+                    enabled = selectedApps.isNotEmpty() && !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PermPalette.primaryCtaBg(isDark),
+                        contentColor = PermPalette.primaryCtaText(isDark)
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                ) {
+                    Text(
+                        text = "确认拦截已选 ${selectedApps.size} 款应用（$totalDomains 域）",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+        }
+    }
+
+    if (showBatchDisableConfirm && filterIdx == 5 && displayedApps.isNotEmpty()) {
+        val targetPkgs = displayedApps.map { it.pkg }
+        AlertDialog(
+            onDismissRequest = { showBatchDisableConfirm = false },
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("批量关闭追踪黑洞？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("将关闭当前列表中的 ${targetPkgs.size} 款应用的追踪域名实时黑洞（已配置的域名清单将保留，随时可重开或在设置页撤销）。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBatchDisableConfirm = false
+                        onBatchDisableTrackers(targetPkgs)
+                    }
+                ) {
+                    Text(
+                        text = "确认关闭",
+                        color = PermPalette.errorText(isDark),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDisableConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 

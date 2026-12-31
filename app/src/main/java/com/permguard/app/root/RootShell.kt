@@ -21,6 +21,12 @@ object RootShell {
     suspend fun execRootOnly(command: String, timeoutSec: Long = 15): ShellResult =
         PrivilegedShell.execRootOnly(command, timeoutSec)
 
+    suspend fun execRootOnlyWithStdin(
+        command: String,
+        stdinBytes: ByteArray,
+        timeoutSec: Long = 15
+    ): ShellResult = PrivilegedShell.execRootOnlyWithStdin(command, stdinBytes, timeoutSec)
+
     suspend fun isRootAvailable(): Boolean =
         PrivilegedShell.isRootAvailable()
 }

@@ -16,6 +16,13 @@ object NetworkRuleMatcher {
         return h == r || h.endsWith(".$r")
     }
 
+    private fun pathMatches(path: String?, rulePath: String): Boolean {
+        if (path == null || rulePath.isEmpty()) return false
+        if (path == rulePath) return true
+        if (rulePath.endsWith("/")) return path.startsWith(rulePath)
+        return path.startsWith("$rulePath/")
+    }
+
     fun findBlockingRule(
         host: String,
         path: String?,
@@ -32,7 +39,7 @@ object NetworkRuleMatcher {
                     val slash = a.indexOf('/')
                     val aHost = a.substring(0, slash)
                     val aPath = a.substring(slash)
-                    hostMatches(cleanHost, aHost) && path != null && path.startsWith(aPath)
+                    hostMatches(cleanHost, aHost) && pathMatches(path, aPath)
                 } else {
                     hostMatches(cleanHost, a)
                 }
@@ -48,7 +55,7 @@ object NetworkRuleMatcher {
             if (slashIdx > 0) {
                 val rHost = trimmed.substring(0, slashIdx)
                 val rPath = trimmed.substring(slashIdx)
-                if (hostMatches(cleanHost, rHost) && path != null && path.startsWith(rPath)) {
+                if (hostMatches(cleanHost, rHost) && pathMatches(path, rPath)) {
                     return trimmed
                 }
             } else {

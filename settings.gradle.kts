@@ -16,7 +16,19 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
+        // Xposed API 82 is not on Maven Central (formerly JCenter); scope strictly to its group.
+        maven {
+            url = uri("https://api.xposed.info/")
+            content {
+                includeGroup("de.robv.android.xposed")
+            }
+        }
+        maven {
+            url = uri("https://maven.aliyun.com/repository/public")
+            content {
+                includeGroup("de.robv.android.xposed")
+            }
+        }
     }
 }
 

@@ -62,6 +62,7 @@ import com.permguard.app.data.AttentionKind
 import com.permguard.app.data.CategoryBreakdownItem
 import com.permguard.app.data.StatsRange
 import com.permguard.app.data.TrendBucket
+import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermCategory
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -192,6 +193,7 @@ fun ActivityTrendBarChart(
         }
     }
     val midTick = chartCeiling / 2
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
 
     val revealProgress by animateFloatAsState(
         targetValue = if (hasData) 1f else 0f,
@@ -286,7 +288,6 @@ fun ActivityTrendBarChart(
                     val baseY = h - bottomPad
                     val midY = topPad + usableH / 2f
 
-                    val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
                     drawLine(
                         color = gridColor,
                         start = Offset(0f, topPad),
@@ -757,36 +758,44 @@ fun CategoryBreakdownList(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = item.category.label,
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = PermPalette.textPrimary(isDark),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
+                            Spacer(Modifier.weight(1f))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
                                     text = "${item.total} 次",
                                     style = MonoStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = PermPalette.textPrimary(isDark)
+                                    color = PermPalette.textPrimary(isDark),
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                                 if (item.bgCount > 0) {
                                     Text(
                                         text = "后台 ${item.bgCount}",
                                         style = MonoStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                                        color = PermPalette.warningText(isDark)
+                                        color = PermPalette.warningText(isDark),
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                                 if (item.blockedCount > 0) {
                                     Text(
                                         text = "拦截 ${item.blockedCount}",
                                         style = MonoStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                                        color = PermPalette.errorText(isDark)
+                                        color = PermPalette.errorText(isDark),
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -879,7 +888,7 @@ fun CategoryBreakdownList(
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    text = opItem.label,
+                                    text = PermCatalog.labelForOp(opItem.op),
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = PermPalette.textPrimary(isDark),

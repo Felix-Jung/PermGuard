@@ -1,6 +1,7 @@
 package com.permguard.app.ui
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -47,6 +48,7 @@ import com.permguard.app.root.XposedScopeController
 import com.permguard.app.root.XposedScopeStatus
 import com.permguard.app.xposed.SystemPolicyEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -96,6 +98,11 @@ data class MainUiState(
     val allTemplates: List<PermTemplate>
         get() = PolicyStore.allTemplates(config)
 
+    val activeTrackerPackages: Set<String>
+        get() = config.trackerBlockEnabledPackages.filterTo(LinkedHashSet()) { pkg ->
+            config.trackerBlockedDomains[pkg].orEmpty().isNotEmpty()
+        }
+
     val managedPackages: Set<String>
         get() = buildSet {
             addAll(config.appRules.keys)
@@ -103,7 +110,7 @@ data class MainUiState(
             addAll(config.spoofAndroidIdPackages)
             addAll(config.blockedWifiPackages)
             addAll(config.blockedMobilePackages)
-            addAll(config.trackerBlockEnabledPackages)
+            addAll(activeTrackerPackages)
         }
 
     val managedAppCount: Int
@@ -114,7 +121,8 @@ data class MainUiState(
             config.fakeLocationPackages.size +
             config.spoofAndroidIdPackages.size +
             config.blockedWifiPackages.size +
-            config.blockedMobilePackages.size
+            config.blockedMobilePackages.size +
+            activeTrackerPackages.size
 
     val blockedEventCount: Int
         get() = events.count { it.isBlocked || it.isFaked }
@@ -181,6 +189,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
+    private var refreshJob: Job? = null
+    private var globalStatsRangeJob: Job? = null
+    private var appStatsRangeJob: Job? = null
+    internal var globalScanJob: Job? = null
+
     private val onboardingPrefs by lazy {
         getApplication<Application>().getSharedPreferences("permguard_prefs", Context.MODE_PRIVATE)
     }
@@ -234,7 +247,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshAll() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val ctx = getApplication<Application>()
             val config = withContext(Dispatchers.IO) { PolicyStore.loadConfig(ctx) }
@@ -571,27 +585,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setGlobalStatsRange(range: StatsRange) {
         _uiState.update { it.copy(globalStatsRange = range) }
-        viewModelScope.launch {
+        globalStatsRangeJob?.cancel()
+        globalStatsRangeJob = viewModelScope.launch {
             val ctx = getApplication<Application>()
             val events = _uiState.value.events
             val snapshot = withContext(Dispatchers.IO) {
                 ActivityStatsStore.getGlobalAnalytics(ctx, range, events)
             }
-            _uiState.update { it.copy(globalStatsRange = range, globalAnalytics = snapshot) }
+            _uiState.update {
+                if (it.globalStatsRange == range) {
+                    it.copy(globalStatsRange = range, globalAnalytics = snapshot)
+                } else {
+                    it
+                }
+            }
         }
     }
 
     fun setAppStatsRange(range: StatsRange) {
         _uiState.update { it.copy(selectedAppStatsRange = range) }
         val pkg = _uiState.value.selectedAppPkg ?: return
-        viewModelScope.launch {
+        appStatsRangeJob?.cancel()
+        appStatsRangeJob = viewModelScope.launch {
             val ctx = getApplication<Application>()
             val events = _uiState.value.events
             val snapshot = withContext(Dispatchers.IO) {
                 ActivityStatsStore.getAppAnalytics(ctx, pkg, range, events)
             }
             _uiState.update {
-                if (it.selectedAppPkg == pkg) {
+                if (it.selectedAppPkg == pkg && it.selectedAppStatsRange == range) {
                     it.copy(selectedAppStatsRange = range, selectedAppAnalytics = snapshot)
                 } else {
                     it
@@ -744,7 +766,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val caps = _uiState.value.capabilities
             if (caps.canManageAppOps) {
                 val rulesMap = specs.associate { it.op to mode }
-                val grantedPerms = grantedPermissionsFor(ctx, pkg)
+                val grantedPerms = withContext(Dispatchers.IO) { grantedPermissionsFor(ctx, pkg) }
                 AppOpsController.applyRulesBatch(
                     pkg = pkg,
                     rules = rulesMap,
@@ -803,7 +825,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val caps = _uiState.value.capabilities
             if (caps.canManageAppOps) {
                 val grantedPackages = if (spec.isRuntimePermission && spec.androidPermission != null) {
-                    pkgs.filter { isRuntimeGranted(ctx, it, spec.androidPermission) }.toSet()
+                    withContext(Dispatchers.IO) {
+                        pkgs.filter { isRuntimeGranted(ctx, it, spec.androidPermission) }.toSet()
+                    }
                 } else {
                     emptySet()
                 }
@@ -868,8 +892,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val caps = _uiState.value.capabilities
             if (caps.canManageAppOps) {
+                val grantedByPkg = withContext(Dispatchers.IO) {
+                    packages.associateWith { grantedPermissionsFor(ctx, it) }
+                }
                 packages.forEach { pkg ->
-                    val grantedPerms = grantedPermissionsFor(ctx, pkg)
+                    val grantedPerms = grantedByPkg[pkg].orEmpty()
                     AppOpsController.applyRulesBatch(
                         pkg = pkg,
                         rules = template.rules,
@@ -928,8 +955,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val newApps = current.appRules.toMutableMap()
             newApps[pkg] = pkgMap
 
-            val saved = withContext(Dispatchers.IO) {
-                PolicyStore.saveConfig(ctx, current.copy(appRules = newApps))
+            val appLabel = _uiState.value.appLabels[pkg] ?: pkg
+            val (saved, undoList) = withContext(Dispatchers.IO) {
+                val u = UndoHistoryStore.record(ctx, "$appLabel · ${spec.label} → 假授权返空", pkg, current)
+                val s = PolicyStore.saveConfig(ctx, current.copy(appRules = newApps))
+                s to u
             }
 
             if (_uiState.value.capabilities.canManageAppOps) {
@@ -948,6 +978,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     config = saved,
+                    undoEntries = undoList,
                     selectedAppOps = refreshed,
                     snackbarMessage = "已为「${spec.label}」开启假授权(免弹窗并返回空)"
                 )
@@ -1001,7 +1032,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         spoofAndroidIdPackages = current.spoofAndroidIdPackages - pkg,
                         customAndroidIds = current.customAndroidIds - pkg,
                         blockedWifiPackages = current.blockedWifiPackages - pkg,
-                        blockedMobilePackages = current.blockedMobilePackages - pkg
+                        blockedMobilePackages = current.blockedMobilePackages - pkg,
+                        trackerBlockEnabledPackages = current.trackerBlockEnabledPackages - pkg,
+                        trackerBlockedDomains = current.trackerBlockedDomains - pkg,
+                        trackerAllowedDomains = current.trackerAllowedDomains - pkg
                     )
                 )
                 s to u
@@ -1447,6 +1481,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAppLockEnabled(enabled: Boolean) {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
+            if (enabled) {
+                val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (km?.isDeviceSecure != true) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "系统尚未设置锁屏密码或生物识别，无法开启应用锁")
+                    }
+                    return@launch
+                }
+            }
             val saved = withContext(Dispatchers.IO) {
                 PolicyStore.saveConfig(ctx, _uiState.value.config.copy(appLockEnabled = enabled))
             }
@@ -1569,7 +1612,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         spoofAndroidIdPackages = emptySet(),
                         customAndroidIds = emptyMap(),
                         fakeLocationEnabled = false,
-                        fakeLocationName = ""
+                        fakeLocationName = "",
+                        trackerBlockEnabledPackages = emptySet(),
+                        trackerBlockedDomains = emptyMap(),
+                        trackerAllowedDomains = emptyMap()
                     )
                 )
                 Triple(s, u, ActivityStatsStore.getLocalDataSizeBytes(ctx))
@@ -1847,12 +1893,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearLogs() {
         viewModelScope.launch {
-            if (!_uiState.value.rootAvailable) return@launch
-            val ok = SystemBridgeReader.clearEvents(getApplication())
+            val ctx = getApplication<Application>()
+            val bridgeOk = if (_uiState.value.capabilities.backend == ActiveBackend.ROOT) {
+                SystemBridgeReader.clearEvents(ctx)
+            } else {
+                true
+            }
+            val globalRange = _uiState.value.globalStatsRange
+            val selPkg = _uiState.value.selectedAppPkg
+            val appRange = _uiState.value.selectedAppStatsRange
+            val bundle = withContext(Dispatchers.IO) {
+                ActivityStatsStore.clearStats(ctx)
+                LoadedAnalyticsBundle(
+                    undoEntries = _uiState.value.undoEntries,
+                    stats7d = ActivityStatsStore.getPeriodStats(ctx, 7),
+                    stats30d = ActivityStatsStore.getPeriodStats(ctx, 30),
+                    globalAnalytics = ActivityStatsStore.getGlobalAnalytics(ctx, globalRange, emptyList()),
+                    appAnalytics = selPkg?.let { ActivityStatsStore.getAppAnalytics(ctx, it, appRange, emptyList()) },
+                    localDataSizeBytes = ActivityStatsStore.getLocalDataSizeBytes(ctx)
+                )
+            }
             _uiState.update {
                 it.copy(
-                    events = if (ok) emptyList() else it.events,
-                    snackbarMessage = if (ok) "已清空权限访问记录" else "清空失败"
+                    events = emptyList(),
+                    stats7d = bundle.stats7d,
+                    stats30d = bundle.stats30d,
+                    globalAnalytics = bundle.globalAnalytics,
+                    selectedAppAnalytics = if (it.selectedAppPkg == selPkg) bundle.appAnalytics else it.selectedAppAnalytics,
+                    localDataSizeBytes = bundle.localDataSizeBytes,
+                    snackbarMessage = if (bridgeOk) "已清空权限访问记录与统计" else "已清空本地统计，但系统日志清空失败"
                 )
             }
         }
@@ -1863,23 +1932,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importConfigJson(raw: String) {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
+            val current = _uiState.value.config
+            _uiState.update { it.copy(busyMessage = "正在导入配置备份...") }
             val result = withContext(Dispatchers.IO) { PolicyStore.importConfigJson(ctx, raw) }
             result.onSuccess { cfg ->
-                if (_uiState.value.rootAvailable) {
+                val (undoList, dataBytes) = withContext(Dispatchers.IO) {
+                    val u = UndoHistoryStore.record(ctx, "导入配置备份（${cfg.appRules.size} 款规则）", null, current)
+                    u to ActivityStatsStore.getLocalDataSizeBytes(ctx)
+                }
+                val caps = _uiState.value.capabilities
+                if (caps.canManageAppOps) {
+                    val removedPkgs = (current.appRules.keys - cfg.appRules.keys).toList()
+                    removedPkgs.forEach { pkg -> AppOpsController.resetAppOps(pkg) }
+                    val grantedByPkg = withContext(Dispatchers.IO) {
+                        cfg.appRules.keys.associateWith { grantedPermissionsFor(ctx, it) }
+                    }
+                    cfg.appRules.forEach { (pkg, rules) ->
+                        if (rules.isNotEmpty()) {
+                            AppOpsController.applyRulesBatch(
+                                pkg = pkg,
+                                rules = rules,
+                                grantedPermissions = grantedByPkg[pkg].orEmpty(),
+                                motionPrecisionOnly = cfg.motionSensorPrecisionOnly
+                            )
+                        }
+                    }
                     AppOpsController.syncAllMotionSensorStates(cfg)
+                }
+                if (caps.canUseFirewall) {
                     syncFirewallForConfig(cfg)
+                }
+                if (caps.backend == ActiveBackend.ROOT) {
                     PolicyStore.syncToSystemServer(cfg)
                 }
+                val selPkg = _uiState.value.selectedAppPkg
+                val refreshed = if (selPkg != null) buildAppPermStates(selPkg, cfg) else _uiState.value.selectedAppOps
+                val trackerCount = cfg.trackerBlockEnabledPackages.count { pkg ->
+                    cfg.trackerBlockedDomains[pkg].orEmpty().isNotEmpty()
+                }
+                val trackerSuffix = if (trackerCount > 0) " · $trackerCount 款追踪黑洞" else ""
                 _uiState.update {
                     it.copy(
                         config = cfg,
-                        snackbarMessage = "导入成功：共 ${cfg.appRules.size} 个应用规则"
+                        undoEntries = undoList,
+                        selectedAppOps = refreshed,
+                        localDataSizeBytes = dataBytes,
+                        busyMessage = null,
+                        snackbarMessage = "导入成功：共 ${cfg.appRules.size} 款应用规则$trackerSuffix"
                     )
                 }
             }.onFailure { err ->
                 Log.w("PermGuardVM", "importConfigJson failed: ${err.message}", err)
                 _uiState.update {
-                    it.copy(snackbarMessage = "导入失败：备份 JSON 格式无效，请检查内容是否完整")
+                    it.copy(
+                        busyMessage = null,
+                        snackbarMessage = "导入失败：备份 JSON 格式无效，请检查内容是否完整"
+                    )
                 }
             }
         }

@@ -125,6 +125,9 @@ object SystemPolicyEngine {
     private var lastFileMtime = -1L
 
     @Volatile
+    private var lastFileSize = -1L
+
+    @Volatile
     private var testingMode = false
 
     private val uidProcStates = ConcurrentHashMap<Int, Int>()
@@ -309,6 +312,7 @@ object SystemPolicyEngine {
         snapshot = PolicySnapshot()
         lastCheckMonoMs = 0L
         lastFileMtime = -1L
+        lastFileSize = -1L
         uidProcStates.clear()
         uidPkgCache.clear()
     }
@@ -317,6 +321,7 @@ object SystemPolicyEngine {
         testingMode = false
         lastCheckMonoMs = 0L
         lastFileMtime = -1L
+        lastFileSize = -1L
         maybeReload()
     }
 
@@ -350,7 +355,8 @@ object SystemPolicyEngine {
             val file = File(SystemPaths.POLICY_FILE)
             if (!file.exists()) return
             val mtime = file.lastModified()
-            if (mtime == lastFileMtime && mtime > 0L) return
+            val size = file.length()
+            if (mtime == lastFileMtime && size == lastFileSize && mtime > 0L) return
 
             val text = file.readText()
             if (text.isBlank()) return
@@ -442,6 +448,7 @@ object SystemPolicyEngine {
                 trackerRules = trackerRules
             )
             lastFileMtime = mtime
+            lastFileSize = size
             SystemEventLogger.writeStatusAsync(updatedMs)
         } catch (_: Throwable) {
         }

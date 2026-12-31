@@ -29,11 +29,14 @@ import com.permguard.app.model.PermMode
 import com.permguard.app.model.PermSpec
 import com.permguard.app.model.PermTemplate
 import com.permguard.app.model.SystemHookStatus
+import com.permguard.app.noir.ActionType
 import com.permguard.app.noir.ApkScanner
 import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.NoirScanStore
+import com.permguard.app.noir.Recommendation
+import com.permguard.app.noir.RiskThresholds
 import com.permguard.app.noir.ScanProgress
 import com.permguard.app.noir.ScanSummary
-import com.permguard.app.noir.NoirScanStore
 import com.permguard.app.root.ActiveBackend
 import com.permguard.app.root.AppManagerController
 import com.permguard.app.root.AppOpsController
@@ -47,6 +50,7 @@ import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.root.XposedScopeController
 import com.permguard.app.root.XposedScopeStatus
 import com.permguard.app.xposed.SystemPolicyEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -194,10 +198,19 @@ fun MainViewModel.scanAppPrivacyAudit(pkg: String) {
             val audit = ApkScanner.scanSingleApp(ctx, pkg)
             if (audit != null) {
                 val merged = NoirScanStore.upsert(_uiState.value.noirSummary, audit)
-                if (merged != null) {
-                    _uiState.update { it.copy(noirSummary = merged) }
-                    withContext(Dispatchers.IO) { NoirScanStore.save(ctx, merged) }
+                    ?: ScanSummary(
+                        scannedAtMillis = System.currentTimeMillis(),
+                        totalPackagesOnDevice = maxOf(1, _uiState.value.apps.size),
+                        candidatePackages = 1,
+                        highRiskCount = if (audit.score >= RiskThresholds.HIGH_RISK_SCORE) 1 else 0,
+                        uniqueTrackerDomains = audit.trackerHosts.sorted(),
+                        apps = listOf(audit)
+                    )
+                val dataBytes = withContext(Dispatchers.IO) {
+                    NoirScanStore.save(ctx, merged)
+                    ActivityStatsStore.getLocalDataSizeBytes(ctx)
                 }
+                _uiState.update { it.copy(noirSummary = merged, localDataSizeBytes = dataBytes) }
             }
             _uiState.update {
                 if (it.selectedAppPkg == pkg) {
@@ -226,9 +239,12 @@ fun MainViewModel.scanAppPrivacyAudit(pkg: String) {
 }
 
 fun MainViewModel.toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
+    val caps = _uiState.value.capabilities
     val scopeState = _uiState.value.xposedScope.stateFor(pkg)
+    val appLabel = _uiState.value.appLabels[pkg] ?: pkg
     val msg = when {
         !enabled -> "已关闭追踪域名拦截"
+        !caps.canUseSystemHooks -> "规则已保存（当前为 ${caps.backend.label}，需 Root + 系统框架模块生效）"
         scopeState == ScopeCheckState.IN_SCOPE -> "已开启追踪域名拦截（作用域已就绪，重启目标应用即生效）"
         scopeState == ScopeCheckState.MISSING && _uiState.value.xposedScope.cliAvailable ->
             "规则已保存，但该应用未勾作用域（点下方按钮一键加入）"
@@ -243,6 +259,8 @@ fun MainViewModel.toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
             }
             cfg.copy(trackerBlockEnabledPackages = nextEnabled)
         },
+        undoSummary = "$appLabel · ${if (enabled) "开启" else "关闭"}追踪域名黑洞",
+        undoPkg = pkg,
         message = msg
     )
 }
@@ -266,11 +284,14 @@ fun MainViewModel.addAppsToXposedScope(pkgs: Collection<String>) {
 }
 
 fun MainViewModel.blockTrackerDomains(pkg: String, domains: Collection<String>, enableNow: Boolean = true) {
-    val cleaned = domains.mapNotNull { normalizeDomainRule(it) }.distinct()
+    val cleaned = domains.mapNotNull { normalizeTrackerDomainRule(it) }.distinct()
     if (cleaned.isEmpty()) {
         _uiState.update { it.copy(snackbarMessage = "请输入有效的域名规则（例如 alog.umeng.com）") }
         return
     }
+    val caps = _uiState.value.capabilities
+    val appLabel = _uiState.value.appLabels[pkg] ?: pkg
+    val suffix = if (!caps.canUseSystemHooks) "（当前为 ${caps.backend.label}，需 Root + 框架模块生效）" else ""
     updateTrackerConfig(
         transform = { cfg ->
             val map = cfg.trackerBlockedDomains.toMutableMap()
@@ -282,11 +303,14 @@ fun MainViewModel.blockTrackerDomains(pkg: String, domains: Collection<String>, 
                 trackerBlockEnabledPackages = nextEnabled
             )
         },
-        message = "已添加 ${cleaned.size} 条拦截域名规则"
+        undoSummary = "$appLabel · 添加 ${cleaned.size} 条黑洞域名",
+        undoPkg = pkg,
+        message = "已添加 ${cleaned.size} 条拦截域名规则$suffix"
     )
 }
 
 fun MainViewModel.removeTrackerBlockedDomain(pkg: String, domain: String) {
+    val appLabel = _uiState.value.appLabels[pkg] ?: pkg
     updateTrackerConfig(
         transform = { cfg ->
             val map = cfg.trackerBlockedDomains.toMutableMap()
@@ -298,16 +322,19 @@ fun MainViewModel.removeTrackerBlockedDomain(pkg: String, domain: String) {
                 trackerBlockEnabledPackages = nextEnabled
             )
         },
+        undoSummary = "$appLabel · 移除黑洞域名 $domain",
+        undoPkg = pkg,
         message = "已移除拦截规则：$domain"
     )
 }
 
 fun MainViewModel.addTrackerAllowedDomain(pkg: String, domain: String) {
-    val cleaned = normalizeDomainRule(domain)
+    val cleaned = normalizeTrackerDomainRule(domain)
     if (cleaned == null) {
         _uiState.update { it.copy(snackbarMessage = "请输入有效的白名单域名") }
         return
     }
+    val appLabel = _uiState.value.appLabels[pkg] ?: pkg
     updateTrackerConfig(
         transform = { cfg ->
             val map = cfg.trackerAllowedDomains.toMutableMap()
@@ -315,11 +342,14 @@ fun MainViewModel.addTrackerAllowedDomain(pkg: String, domain: String) {
             map[pkg] = nextSet
             cfg.copy(trackerAllowedDomains = map)
         },
+        undoSummary = "$appLabel · 放行白名单 $cleaned",
+        undoPkg = pkg,
         message = "已加入放行白名单：$cleaned"
     )
 }
 
 fun MainViewModel.removeTrackerAllowedDomain(pkg: String, domain: String) {
+    val appLabel = _uiState.value.appLabels[pkg] ?: pkg
     updateTrackerConfig(
         transform = { cfg ->
             val map = cfg.trackerAllowedDomains.toMutableMap()
@@ -327,11 +357,42 @@ fun MainViewModel.removeTrackerAllowedDomain(pkg: String, domain: String) {
             if (nextSet.isEmpty()) map.remove(pkg) else map[pkg] = nextSet
             cfg.copy(trackerAllowedDomains = map)
         },
+        undoSummary = "$appLabel · 移除白名单 $domain",
+        undoPkg = pkg,
         message = "已移除放行白名单：$domain"
     )
 }
 
-private fun MainViewModel.normalizeDomainRule(raw: String): String? {
+fun MainViewModel.applyNoirRecommendation(pkg: String, rec: Recommendation, audit: AppAuditResult?) {
+    when (rec.action) {
+        ActionType.SPOOF_IDENTITY -> toggleAppSpoofAndroidId(pkg, true)
+        ActionType.HIDE_APP_LIST -> setPermissionModeByOp(pkg, "GET_INSTALLED_APPS", PermMode.IGNORE)
+        ActionType.BLOCK_CLIPBOARD -> setPermissionModeByOp(pkg, "READ_CLIPBOARD", PermMode.IGNORE)
+        ActionType.APPOP_USAGE_STATS -> setPermissionModeByOp(pkg, "GET_USAGE_STATS", PermMode.IGNORE)
+        ActionType.APPOP_PROJECT_MEDIA -> setPermissionModeByOp(pkg, "PROJECT_MEDIA", PermMode.DENY)
+        ActionType.BLOCK_TRACKER_DOMAINS -> {
+            val hosts = audit?.trackerHosts.orEmpty()
+            if (hosts.isNotEmpty()) {
+                blockTrackerDomains(pkg, hosts, enableNow = true)
+            } else {
+                _uiState.update { it.copy(snackbarMessage = "未检测到可自动拉黑的追踪域名") }
+            }
+        }
+        ActionType.BLOCK_DNS -> {
+            val hosts = audit?.trackerHosts.orEmpty()
+            if (hosts.isNotEmpty()) {
+                blockTrackerDomains(pkg, hosts, enableNow = true)
+            } else {
+                setAppNetworkRule(pkg, blockWifi = true, blockMobile = true)
+            }
+        }
+        ActionType.REVIEW -> {
+            _uiState.update { it.copy(snackbarMessage = "该项建议人工核对域名与权限后再决定") }
+        }
+    }
+}
+
+internal fun normalizeTrackerDomainRule(raw: String): String? {
     var s = raw.trim().lowercase()
         .removePrefix("https://")
         .removePrefix("http://")
@@ -344,20 +405,41 @@ private fun MainViewModel.normalizeDomainRule(raw: String): String? {
 
 private fun MainViewModel.updateTrackerConfig(
     transform: (PermConfig) -> PermConfig,
+    undoSummary: String,
+    undoPkg: String? = null,
     message: String
 ) {
     viewModelScope.launch {
         val ctx = getApplication<Application>()
-        val saved = withContext(Dispatchers.IO) {
-            PolicyStore.saveConfig(ctx, transform(_uiState.value.config))
+        val current = _uiState.value.config
+        val (saved, undoList, dataBytes) = withContext(Dispatchers.IO) {
+            val u = UndoHistoryStore.record(ctx, undoSummary, undoPkg, current)
+            val s = PolicyStore.saveConfig(ctx, transform(current))
+            Triple(s, u, ActivityStatsStore.getLocalDataSizeBytes(ctx))
         }
-        if (_uiState.value.rootAvailable) {
+        if (_uiState.value.capabilities.backend == ActiveBackend.ROOT) {
             PolicyStore.syncToSystemServer(saved)
         }
         _uiState.update {
             it.copy(
                 config = saved,
+                undoEntries = undoList,
+                localDataSizeBytes = dataBytes,
                 snackbarMessage = message
+            )
+        }
+    }
+}
+
+fun MainViewModel.cancelGlobalPrivacyScan() {
+    globalScanJob?.cancel()
+    globalScanJob = null
+    if (_uiState.value.noirScanning) {
+        _uiState.update {
+            it.copy(
+                noirScanning = false,
+                noirProgress = null,
+                snackbarMessage = "已取消全机隐私扫描"
             )
         }
     }
@@ -368,7 +450,8 @@ fun MainViewModel.startGlobalPrivacyScan(fullRescan: Boolean = false) {
     val prevSummary = _uiState.value.noirSummary
     val previous = if (fullRescan) emptyList() else prevSummary?.apps.orEmpty()
     _uiState.update { it.copy(noirScanning = true, noirProgress = null) }
-    viewModelScope.launch {
+    globalScanJob?.cancel()
+    globalScanJob = viewModelScope.launch {
         try {
             val ctx = getApplication<Application>()
             val rawSummary = ApkScanner.scanDevice(
@@ -389,14 +472,26 @@ fun MainViewModel.startGlobalPrivacyScan(fullRescan: Boolean = false) {
                 }
             )
             val finalSummary = NoirScanStore.finalizeWithHistory(prevSummary, rawSummary)
-            withContext(Dispatchers.IO) { NoirScanStore.save(ctx, finalSummary) }
+            val dataBytes = withContext(Dispatchers.IO) {
+                NoirScanStore.save(ctx, finalSummary)
+                ActivityStatsStore.getLocalDataSizeBytes(ctx)
+            }
             val reusedHint = if (finalSummary.reusedCount > 0) " · 复用 ${finalSummary.reusedCount} 款未变化应用" else ""
             _uiState.update {
                 it.copy(
                     noirSummary = finalSummary,
                     noirScanning = false,
                     noirProgress = null,
+                    localDataSizeBytes = dataBytes,
                     snackbarMessage = "全机扫描完成：${finalSummary.candidatePackages} 款候选 · ${finalSummary.highRiskCount} 款高风险 · ${finalSummary.uniqueTrackerDomains.size} 个追踪域名$reusedHint"
+                )
+            }
+        } catch (_: CancellationException) {
+            _uiState.update {
+                it.copy(
+                    noirScanning = false,
+                    noirProgress = null,
+                    snackbarMessage = "已取消全机隐私扫描"
                 )
             }
         } catch (err: Throwable) {
@@ -409,11 +504,14 @@ fun MainViewModel.startGlobalPrivacyScan(fullRescan: Boolean = false) {
                     snackbarMessage = msg
                 )
             }
+        } finally {
+            globalScanJob = null
         }
     }
 }
 
 fun MainViewModel.applyNoirBatchBlockTrackers(results: List<AppAuditResult>) {
+    if (_uiState.value.busyMessage != null) return
     val whitelist = _uiState.value.config.whitelistPackages
     val targets = results.filter {
         it.trackerHosts.isNotEmpty() &&
@@ -425,32 +523,40 @@ fun MainViewModel.applyNoirBatchBlockTrackers(results: List<AppAuditResult>) {
         return
     }
     viewModelScope.launch {
+        _uiState.update { it.copy(busyMessage = "正在为 ${targets.size} 款应用启用追踪域名黑洞...") }
         val ctx = getApplication<Application>()
         val current = _uiState.value.config
         val map = current.trackerBlockedDomains.toMutableMap()
         val enabled = current.trackerBlockEnabledPackages.toMutableSet()
         val touched = ArrayList<String>()
         targets.forEach { app ->
-            val cleaned = app.trackerHosts.mapNotNull { normalizeDomainRule(it) }
+            val cleaned = app.trackerHosts.mapNotNull { normalizeTrackerDomainRule(it) }
             if (cleaned.isNotEmpty()) {
                 map[app.pkg] = (map[app.pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
                 enabled.add(app.pkg)
                 touched.add(app.pkg)
             }
         }
-        val saved = withContext(Dispatchers.IO) {
-            PolicyStore.saveConfig(
+        val (saved, undoList, dataBytes) = withContext(Dispatchers.IO) {
+            val u = UndoHistoryStore.record(ctx, "NOIR 批量拦截 ${touched.size} 款应用追踪域名", null, current)
+            val s = PolicyStore.saveConfig(
                 ctx,
                 current.copy(trackerBlockedDomains = map, trackerBlockEnabledPackages = enabled)
             )
+            Triple(s, u, ActivityStatsStore.getLocalDataSizeBytes(ctx))
         }
-        if (_uiState.value.rootAvailable) {
+        val caps = _uiState.value.capabilities
+        if (caps.backend == ActiveBackend.ROOT) {
             PolicyStore.syncToSystemServer(saved)
         }
         // Rules only take effect inside apps that are in the LSPosed/Vector scope:
         // auto-add the missing ones (without force-stopping running apps).
         val scope = _uiState.value.xposedScope
-        val missing = if (scope.canInspect) touched.filterNot { scope.contains(it) } else emptyList()
+        val missing = if (caps.canUseSystemHooks && scope.canInspect) {
+            touched.filterNot { scope.contains(it) }
+        } else {
+            emptyList()
+        }
         var addedToScope = 0
         var refreshedScope = scope
         if (missing.isNotEmpty() && scope.cliAvailable) {
@@ -459,16 +565,49 @@ fun MainViewModel.applyNoirBatchBlockTrackers(results: List<AppAuditResult>) {
             refreshedScope = XposedScopeController.readScope(ctx)
         }
         val msg = when {
-            !scope.canInspect -> "已为 ${touched.size} 款应用启用追踪域名黑洞（请确认已在 LSPosed 勾选目标应用）"
-            missing.isEmpty() -> "已为 ${touched.size} 款应用启用追踪域名黑洞（作用域均已就绪）"
+            !caps.canUseSystemHooks ->
+                "已保存 ${touched.size} 款应用的追踪域名规则（当前为 ${caps.backend.label}，需 Root + 框架模块生效）"
+            !scope.canInspect -> "已为 ${touched.size} 款应用启用追踪域名黑洞（请确认已在 LSPosed 勾选目标应用并重启）"
+            missing.isEmpty() -> "已为 ${touched.size} 款应用启用追踪域名黑洞（作用域已就绪，重启目标应用生效）"
             addedToScope > 0 -> "已为 ${touched.size} 款应用启用黑洞，并自动加入 $addedToScope 款应用的作用域（下次启动这些应用时生效）"
             else -> "已为 ${touched.size} 款应用保存规则；其中 ${missing.size} 款需在 LSPosed/Vector 勾选作用域后生效"
         }
         _uiState.update {
             it.copy(
                 config = saved,
+                undoEntries = undoList,
+                localDataSizeBytes = dataBytes,
                 xposedScope = refreshedScope,
+                busyMessage = null,
                 snackbarMessage = msg
+            )
+        }
+    }
+}
+
+fun MainViewModel.applyNoirBatchDisableTrackers(pkgs: List<String>) {
+    if (_uiState.value.busyMessage != null || pkgs.isEmpty()) return
+    viewModelScope.launch {
+        _uiState.update { it.copy(busyMessage = "正在批量关闭 ${pkgs.size} 款应用的追踪黑洞...") }
+        val ctx = getApplication<Application>()
+        val current = _uiState.value.config
+        val targetSet = pkgs.toSet()
+        val nextEnabled = current.trackerBlockEnabledPackages - targetSet
+        val (saved, undoList, dataBytes) = withContext(Dispatchers.IO) {
+            val u = UndoHistoryStore.record(ctx, "NOIR 批量关闭 ${pkgs.size} 款应用追踪黑洞", null, current)
+            val s = PolicyStore.saveConfig(ctx, current.copy(trackerBlockEnabledPackages = nextEnabled))
+            Triple(s, u, ActivityStatsStore.getLocalDataSizeBytes(ctx))
+        }
+        if (_uiState.value.capabilities.backend == ActiveBackend.ROOT) {
+            PolicyStore.syncToSystemServer(saved)
+        }
+        _uiState.update {
+            it.copy(
+                config = saved,
+                undoEntries = undoList,
+                localDataSizeBytes = dataBytes,
+                busyMessage = null,
+                snackbarMessage = "已关闭 ${pkgs.size} 款应用的追踪域名黑洞（域名列表保留，可随时重开）"
             )
         }
     }

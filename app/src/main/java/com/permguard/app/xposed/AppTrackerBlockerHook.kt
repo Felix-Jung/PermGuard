@@ -11,6 +11,8 @@ import java.net.InetSocketAddress
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -31,6 +33,11 @@ object AppTrackerBlockerHook {
 
     private val installed = AtomicBoolean(false)
     private val logThrottle = ConcurrentHashMap<String, Long>()
+    private val callbackExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "PermGuardTrackerCb").apply { isDaemon = true }
+        }
+    }
 
     fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
         val pkg = lpparam.packageName
@@ -111,13 +118,14 @@ object AppTrackerBlockerHook {
                             if (param.method.name == "enqueue") {
                                 val callback = param.args.firstOrNull()
                                 if (callback != null) {
+                                    val callObj = param.thisObject
+                                    val failure = IOException("Blocked by PermGuard: $host")
                                     runCatching {
-                                        XposedHelpers.callMethod(
-                                            callback,
-                                            "onFailure",
-                                            param.thisObject,
-                                            IOException("Blocked by PermGuard: $host")
-                                        )
+                                        callbackExecutor.execute {
+                                            runCatching {
+                                                XposedHelpers.callMethod(callback, "onFailure", callObj, failure)
+                                            }
+                                        }
                                     }
                                 }
                                 param.result = null

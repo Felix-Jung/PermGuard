@@ -146,6 +146,8 @@ class InteractiveHighlightState(
 ) {
     private val highlightSpec = spring<Float>(dampingRatio = 0.50f, stiffness = 300f)
     private val offsetSpec = spring<Offset>(dampingRatio = 0.50f, stiffness = 300f)
+    private var pressJob: Job? = null
+    private var offsetJob: Job? = null
 
     val pressProgressAnim = Animatable(0f)
     val offsetAnim = Animatable(Offset.Zero, Offset.VectorConverter)
@@ -154,16 +156,20 @@ class InteractiveHighlightState(
     val offset: Offset get() = offsetAnim.value
 
     fun onDown(position: Offset) {
-        scope.launch { offsetAnim.snapTo(position) }
-        scope.launch { pressProgressAnim.animateTo(1f, highlightSpec) }
+        offsetJob?.cancel()
+        offsetJob = scope.launch { offsetAnim.snapTo(position) }
+        pressJob?.cancel()
+        pressJob = scope.launch { pressProgressAnim.animateTo(1f, highlightSpec) }
     }
 
     fun onMove(position: Offset) {
-        scope.launch { offsetAnim.animateTo(position, offsetSpec) }
+        offsetJob?.cancel()
+        offsetJob = scope.launch { offsetAnim.animateTo(position, offsetSpec) }
     }
 
     fun onRelease() {
-        scope.launch { pressProgressAnim.animateTo(0f, highlightSpec) }
+        pressJob?.cancel()
+        pressJob = scope.launch { pressProgressAnim.animateTo(0f, highlightSpec) }
     }
 }
 
@@ -179,6 +185,13 @@ fun Modifier.interactiveHighlight(
     val runtimeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(INTERACTIVE_HIGHLIGHT_AGSL) }.getOrNull()
+        } else {
+            null
+        }
+    }
+    val shaderBrush = remember(runtimeShader) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
+            ShaderBrush(runtimeShader)
         } else {
             null
         }
@@ -205,7 +218,7 @@ fun Modifier.interactiveHighlight(
             val progress = state.pressProgress
             if (progress <= 0.002f) return@drawWithContent
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null && shaderBrush != null) {
                 val glowColor = Color.White.copy(alpha = 0.15f * progress)
                 val radius = (size.minDimension * 1.5f).coerceAtLeast(1f)
                 val pos = state.offset
@@ -222,7 +235,7 @@ fun Modifier.interactiveHighlight(
                 runtimeShader.setFloatUniform("radius", radius)
                 runtimeShader.setFloatUniform("position", pos.x, pos.y)
                 drawRect(color = Color.White.copy(alpha = 0.08f * progress))
-                drawRect(brush = ShaderBrush(runtimeShader))
+                drawRect(brush = shaderBrush)
             } else {
                 drawRect(color = Color.White.copy(alpha = 0.25f * progress))
             }
@@ -675,6 +688,7 @@ fun SiblingLiquidBottomBar(
     val isDark = LocalIsDarkTheme.current
     val scope = rememberCoroutineScope()
     val maxIdx = (items.size - 1).coerceAtLeast(0).toFloat()
+    var dragScrollJob by remember { mutableStateOf<Job?>(null) }
 
     val baseTextColor = if (isDark) Color.White.copy(alpha = 0.82f) else Color(0xFF0F172A).copy(alpha = 0.78f)
     val activeTextColor = PermPalette.navActiveContent(isDark)
@@ -694,7 +708,8 @@ fun SiblingLiquidBottomBar(
             selectedTabIndex = { pagerState.currentPage },
             onTabSelected = { targetIndex ->
                 onSelectTab(targetIndex)
-                scope.launch {
+                dragScrollJob?.cancel()
+                dragScrollJob = scope.launch {
                     pagerState.animateScrollToPage(targetIndex)
                 }
             },
@@ -705,7 +720,8 @@ fun SiblingLiquidBottomBar(
             targetPage = { pagerState.targetPage },
             onDragFraction = { fraction ->
                 val (targetPage, offsetFraction) = dockProgressToPage(fraction, items.size)
-                scope.launch {
+                dragScrollJob?.cancel()
+                dragScrollJob = scope.launch {
                     pagerState.scrollToPage(targetPage, offsetFraction)
                 }
             }

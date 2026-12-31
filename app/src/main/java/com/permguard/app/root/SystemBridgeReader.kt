@@ -48,12 +48,22 @@ object SystemBridgeReader {
         }
     }
 
-    suspend fun readRecentEvents(limit: Int = 400, context: Context? = null): List<PermEvent> {
+    suspend fun readRecentEvents(
+        limit: Int = 400,
+        context: Context? = null,
+        retentionDays: Int = 30
+    ): List<PermEvent> {
         val backend = PrivilegedShell.resolveActiveBackend()
         if (backend == ActiveBackend.NONE) return emptyList()
 
         val list = ArrayList<PermEvent>()
-        val cutoff = clearedBeforeTs
+        val persistedCutoff = if (context != null) {
+            withContext(Dispatchers.IO) { HookEventArchive.loadClearedBeforeTs(context) }
+        } else {
+            0L
+        }
+        val cutoff = maxOf(clearedBeforeTs, persistedCutoff)
+        if (cutoff > clearedBeforeTs) clearedBeforeTs = cutoff
 
         if (backend == ActiveBackend.ROOT) {
             val res = RootShell.execRootOnly(
@@ -126,7 +136,7 @@ object SystemBridgeReader {
         // Persist app-process hook events beyond the volatile logcat ring buffer
         if (context != null) {
             val archived = withContext(Dispatchers.IO) {
-                HookEventArchive.mergeAndPersist(context, hookEvents, cutoff)
+                HookEventArchive.mergeAndPersist(context, hookEvents, cutoff, retentionDays)
             }
             list.addAll(archived)
         } else {
@@ -139,9 +149,13 @@ object SystemBridgeReader {
     }
 
     suspend fun clearEvents(context: Context? = null): Boolean {
-        clearedBeforeTs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        clearedBeforeTs = now
         if (context != null) {
-            withContext(Dispatchers.IO) { HookEventArchive.clear(context) }
+            withContext(Dispatchers.IO) {
+                HookEventArchive.saveClearedBeforeTs(context, now)
+                HookEventArchive.clear(context)
+            }
         }
         if (PrivilegedShell.resolveActiveBackend() != ActiveBackend.ROOT) {
             return true

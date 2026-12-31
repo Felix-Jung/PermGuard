@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -226,7 +227,7 @@ fun LogsScreen(
                 }
             }
 
-            val canClear = state.events.isNotEmpty()
+            val canClear = state.events.isNotEmpty() || (state.globalAnalytics?.total ?: 0) > 0
             val clearInteraction = remember { MutableInteractionSource() }
             Surface(
                 modifier = Modifier.liquidPressScale(clearInteraction),
@@ -362,7 +363,7 @@ fun LogsScreen(
                                     EmptyStatePanel(
                                         icon = PermIcons.ShieldCheck,
                                         title = "暂无权限记录",
-                                        subtitle = "当应用触发被拦截的敏感权限（或在概览页开启「记录放行访问」）时，这里会实时展示。",
+                                        subtitle = "当应用触发被拦截的敏感权限（或在「设置」页开启「记录放行访问」）时，这里会实时展示。",
                                         actionLabel = "立即刷新",
                                         onAction = onRefresh
                                     )
@@ -372,7 +373,7 @@ fun LogsScreen(
                                     EmptyStatePanel(
                                         icon = PermIcons.ShieldAlert,
                                         title = "防护引擎未激活",
-                                        subtitle = "在 LSPosed / Vector 中仅勾选「系统框架 (android)」并重启后即可记录敏感权限调用。",
+                                        subtitle = "在 LSPosed / Vector 中勾选「系统框架 (android)」并重启后即可记录敏感权限调用（追踪域名黑洞与精细防摇一摇需额外勾选目标应用）。",
                                         actionLabel = "立即刷新",
                                         onAction = onRefresh
                                     )
@@ -463,6 +464,7 @@ fun LogsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp)
                         .padding(bottom = 20.dp),
@@ -482,6 +484,14 @@ fun LogsScreen(
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
                             color = PermPalette.textSecondary(isDark)
                         )
+                        if (fullTime.isNotBlank()) {
+                            val suffix = if (relativeTime.isNotBlank()) "（$relativeTime）" else ""
+                            Text(
+                                text = "触发时间：$fullTime$suffix",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                                color = PermPalette.textSecondary(isDark).copy(alpha = 0.88f)
+                            )
+                        }
                     }
 
                     val isTrackerEvent = normOp == "TRACKER_BLOCK"
@@ -575,7 +585,11 @@ fun LogsScreen(
             },
             text = {
                 Text(
-                    text = "将清除已保存的 ${state.events.size} 条权限记录，不影响现有规则。",
+                    text = if (state.events.isNotEmpty()) {
+                        "将清除已保存的 ${state.events.size} 条权限记录及统计，不影响现有规则。"
+                    } else {
+                        "将清除已保存的历史统计与权限记录，不影响现有规则。"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = PermPalette.textSecondary(isDark)
                 )
@@ -733,7 +747,7 @@ private fun GlobalAnalyticsOverviewTab(
                         subtitle = if (hookActive) {
                             "当应用在${selectedRange.label}触发敏感权限读取或拦截时，这里将自动生成趋势图、后台占比与异常提醒。"
                         } else {
-                            "在 LSPosed / Vector 中仅勾选「系统框架 (android)」并重启后即可实时统计行为。"
+                            "在 LSPosed / Vector 中勾选「系统框架 (android)」并重启后即可实时统计行为（追踪域名黑洞与精细防摇一摇需额外勾选目标应用）。"
                         },
                         actionLabel = "立即刷新",
                         onAction = onRefresh
@@ -883,7 +897,7 @@ private fun GlobalAnalyticsOverviewTab(
                 ) {
                     AnalyticsMetricTile(
                         label = "总计",
-                        value = analytics.total.toString(),
+                        value = formatCompactMetricCount(analytics.total),
                         valueColor = PermPalette.textPrimary(isDark),
                         modifier = Modifier.weight(1f)
                     )
@@ -895,13 +909,13 @@ private fun GlobalAnalyticsOverviewTab(
                     )
                     AnalyticsMetricTile(
                         label = "峰值",
-                        value = analytics.peakBucket.toString(),
+                        value = formatCompactMetricCount(analytics.peakBucket),
                         valueColor = accent,
                         modifier = Modifier.weight(1f)
                     )
                     AnalyticsMetricTile(
                         label = "已拦截",
-                        value = analytics.blockedTotal.toString(),
+                        value = formatCompactMetricCount(analytics.blockedTotal),
                         valueColor = ModeColors.pillTextFor(PermMode.DENY, isDark),
                         modifier = Modifier.weight(1f)
                     )
@@ -1184,7 +1198,8 @@ private fun AnalyticsMetricTile(
             ),
             color = valueColor,
             maxLines = 1,
-            softWrap = false
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1383,11 +1398,17 @@ private fun AppRankRow(
 
 private fun formatAvg(avg: Float): String {
     if (avg <= 0f) return "0"
-    return if (avg >= 10f) {
-        String.format(Locale.US, "%.0f", avg)
-    } else {
-        String.format(Locale.US, "%.1f", avg)
+    return when {
+        avg >= 10_000f -> String.format(Locale.US, "%.1fk", avg / 1000f)
+        avg >= 10f -> String.format(Locale.US, "%.0f", avg)
+        else -> String.format(Locale.US, "%.1f", avg)
     }
+}
+
+private fun formatCompactMetricCount(value: Int): String = when {
+    value >= 100_000 -> "${value / 1000}k"
+    value >= 10_000 -> String.format(Locale.US, "%.1fk", value / 1000.0)
+    else -> value.toString()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1410,6 +1431,7 @@ private fun LogBentoCard(
     val actionLabel = humanizeActionResult(event.action)
     val actionBg = ModeColors.pillBgForAction(event.action, isDark)
     val actionText = ModeColors.pillTextForAction(event.action, isDark)
+    val isTrackerBlock = PermCatalog.normalizeOpName(event.op) == "TRACKER_BLOCK"
     val isDeny = event.action.equals("DENY", ignoreCase = true)
 
     BentoCard(
@@ -1483,11 +1505,21 @@ private fun LogBentoCard(
 
         if (isDeny) {
             Spacer(Modifier.height(8.dp))
+            val bannerBg = if (isTrackerBlock) {
+                PermPalette.warningContainer(isDark)
+            } else {
+                ModeColors.pillBgFor(PermMode.DENY, isDark)
+            }
+            val bannerFg = if (isTrackerBlock) {
+                PermPalette.warningText(isDark)
+            } else {
+                ModeColors.pillTextFor(PermMode.DENY, isDark)
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(ModeColors.pillBgFor(PermMode.DENY, isDark))
+                    .background(bannerBg)
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1495,13 +1527,17 @@ private fun LogBentoCard(
                 Icon(
                     imageVector = PermIcons.ShieldAlert,
                     contentDescription = null,
-                    tint = ModeColors.pillTextFor(PermMode.DENY, isDark),
+                    tint = bannerFg,
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
-                    text = "该次请求已被彻底拒绝，点此卡片可随时调整为返回空或仅前台",
+                    text = if (isTrackerBlock) {
+                        "该追踪域名已被黑洞拦截，点此卡片可一键放行或移除规则"
+                    } else {
+                        "该次请求已被彻底拒绝，点此卡片可随时调整为返回空或仅前台"
+                    },
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                    color = ModeColors.pillTextFor(PermMode.DENY, isDark),
+                    color = bannerFg,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )

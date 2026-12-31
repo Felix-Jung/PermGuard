@@ -75,8 +75,12 @@ object Domains {
         "connect"
     )
 
+    private val FUNCTIONAL_DOMAINS = listOf(
+        "google.com", "googleapis.com", "gstatic.com"
+    )
+
     private val FUNCTIONAL_SUBSTRINGS = listOf(
-        "googleapis", "google.com", "gstatic", "oppomobile", "heytapmobi"
+        "googleapis", "gstatic", "oppomobile", "heytapmobi"
     )
 
     private val PUSH_LABELS = setOf(
@@ -106,14 +110,18 @@ object Domains {
     )
 
     fun classify(host: String): DomainClass {
-        val labels = host.lowercase().split('.')
+        val lower = host.lowercase().trimEnd('.')
+        val labels = lower.split('.')
         if (labels.any { it in TEST_LABELS }) return DomainClass.REVIEW
-        if (labels.any { it in PUSH_LABELS }) return DomainClass.FUNCTIONAL
 
+        // Explicit tracker/ad/crash/analytics indicators take precedence over broad push vendor labels
+        // (e.g. crashlytics.firebase.com, analytics.firebase.com, log.umengcloud.com, ad.getui.com),
+        // while keeping pure push hosts like msg.umengcloud.com / fcm.googleapis.com FUNCTIONAL.
         if (labels.any { it in BLOCK_EXACT }) return DomainClass.TRACKER
         if (labels.any { label ->
-                BLOCK_SUBSTRINGS.any { label.startsWith(it) } ||
-                    BLOCK_CONTAINS.any { label.contains(it) }
+                BLOCK_SUBSTRINGS.any { token ->
+                    if (token == "umeng" && label == "umengcloud") false else label.startsWith(token)
+                } || BLOCK_CONTAINS.any { label.contains(it) }
             }
         ) return DomainClass.TRACKER
 
@@ -121,8 +129,10 @@ object Domains {
             return DomainClass.TRACKER
         }
 
+        if (labels.any { it in PUSH_LABELS }) return DomainClass.FUNCTIONAL
         if (labels.any { it in FUNCTIONAL_LABELS }) return DomainClass.FUNCTIONAL
-        if (labels.any { it in FUNCTIONAL_SUBSTRINGS }) return DomainClass.FUNCTIONAL
+        if (FUNCTIONAL_DOMAINS.any { lower == it || lower.endsWith(".$it") }) return DomainClass.FUNCTIONAL
+        if (labels.any { label -> FUNCTIONAL_SUBSTRINGS.any { label.contains(it) } }) return DomainClass.FUNCTIONAL
 
         return DomainClass.REVIEW
     }

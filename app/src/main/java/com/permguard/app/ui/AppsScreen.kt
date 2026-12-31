@@ -75,7 +75,6 @@ fun AppsScreen(
     onBatchApplyTemplate: (PermTemplate, List<String>) -> Unit,
     onSetPermForApp: (String, PermSpec, PermMode) -> Unit,
     onApplyOpToApps: (PermSpec, PermMode, List<String>) -> Unit,
-    onRefresh: () -> Unit,
     onOpenGlobalNoir: () -> Unit = {}
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -121,7 +120,10 @@ fun AppsScreen(
                 val r = state.config.appRules[it.pkg]?.size ?: 0
                 val spoof = (if (it.pkg in state.config.fakeLocationPackages) 1 else 0) +
                     (if (it.pkg in state.config.spoofAndroidIdPackages) 1 else 0)
-                r + spoof
+                val net = (if (state.config.isWifiBlocked(it.pkg)) 1 else 0) +
+                    (if (state.config.isMobileBlocked(it.pkg)) 1 else 0)
+                val tracker = if (it.pkg in state.activeTrackerPackages) 1 else 0
+                r + spoof + net + tracker
             }.thenBy { it.isSystem }
                 .thenBy { it.label.lowercase() }
         )
@@ -183,13 +185,19 @@ fun AppsScreen(
 
                 if (viewMode == 0) {
                     if (multiSelectMode) {
-                        val allSelected = selectedPkgs.size == filteredApps.size && filteredApps.isNotEmpty()
+                        val selectablePkgs = remember(filteredApps, state.config.whitelistPackages) {
+                            filteredApps.filterNot {
+                                PermCatalog.isFrameworkExcludedFromBulk(it.pkg) ||
+                                    it.pkg in state.config.whitelistPackages
+                            }.map { it.pkg }.toSet()
+                        }
+                        val allSelected = selectablePkgs.isNotEmpty() && selectablePkgs.all { it in selectedPkgs }
                         SoftPill(
                             text = if (allSelected) "全不选" else "全选",
                             bg = PermPalette.card(isDark),
                             textColor = PermPalette.textPrimary(isDark),
                             onClick = {
-                                selectedPkgs = if (allSelected) emptySet() else filteredApps.map { it.pkg }.toSet()
+                                selectedPkgs = if (allSelected) emptySet() else selectablePkgs
                             }
                         )
                         SoftPill(
@@ -320,8 +328,13 @@ fun AppsScreen(
                                         app.pkg in state.config.spoofAndroidIdPackages
                                     val wifiBlocked = state.config.isWifiBlocked(app.pkg)
                                     val mobileBlocked = state.config.isMobileBlocked(app.pkg)
+                                    val trackerDomainCount = if (app.pkg in state.activeTrackerPackages) {
+                                        state.config.trackerBlockedDomains[app.pkg]?.size ?: 0
+                                    } else {
+                                        0
+                                    }
                                     val hasControl = ignoreCount + fgCount + denyCount + allowCount > 0 ||
-                                        isFake || wifiBlocked || mobileBlocked
+                                        isFake || wifiBlocked || mobileBlocked || trackerDomainCount > 0
                                     val isChecked = app.pkg in selectedPkgs
 
                                     BentoCard(
@@ -459,6 +472,13 @@ fun AppsScreen(
                                                                 text = "禁流量",
                                                                 bg = ModeColors.pillBgFor(PermMode.IGNORE, isDark),
                                                                 textColor = ModeColors.pillTextFor(PermMode.IGNORE, isDark)
+                                                            )
+                                                        }
+                                                        if (trackerDomainCount > 0) {
+                                                            SoftPill(
+                                                                text = "黑洞 $trackerDomainCount 域",
+                                                                bg = PermPalette.errorContainer(isDark),
+                                                                textColor = PermPalette.errorText(isDark)
                                                             )
                                                         }
                                                     }
@@ -690,6 +710,10 @@ fun AppsScreen(
     // Batch Template Picker Sheet
     if (showBatchTemplateSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val eligibleTargets = selectedPkgs.filterNot {
+            PermCatalog.isFrameworkExcludedFromBulk(it) || it in state.config.whitelistPackages
+        }
+        val skippedCount = (selectedPkgs.size - eligibleTargets.size).coerceAtLeast(0)
         ModalBottomSheet(
             onDismissRequest = { showBatchTemplateSheet = false },
             sheetState = sheetState,
@@ -712,12 +736,16 @@ fun AppsScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = "套用模板（${selectedPkgs.size} 款应用）",
+                        text = "套用模板（${eligibleTargets.size} 款应用）",
                         style = MaterialTheme.typography.titleLarge,
                         color = PermPalette.textPrimary(isDark)
                     )
                     Text(
-                        text = "只收紧模板内权限，不会替未授权应用提前点允许。",
+                        text = if (skippedCount > 0) {
+                            "只收紧模板内权限，不提前点允许（已自动跳过 $skippedCount 个核心框架/白名单应用）。"
+                        } else {
+                            "只收紧模板内权限，不会替未授权应用提前点允许。"
+                        },
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
                         color = PermPalette.textSecondary(isDark)
                     )
@@ -731,11 +759,12 @@ fun AppsScreen(
                             trailingText = "${tpl.rules.size} 项",
                             showChevron = true,
                             onClick = {
-                                val targets = selectedPkgs.toList()
                                 showBatchTemplateSheet = false
                                 multiSelectMode = false
                                 selectedPkgs = emptySet()
-                                onBatchApplyTemplate(tpl, targets)
+                                if (eligibleTargets.isNotEmpty()) {
+                                    onBatchApplyTemplate(tpl, eligibleTargets)
+                                }
                             }
                         )
                         if (idx < state.allTemplates.lastIndex) HairlineDivider()

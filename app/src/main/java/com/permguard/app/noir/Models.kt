@@ -72,12 +72,6 @@ data class Recommendation(
     val autoSafe: Boolean
 )
 
-@Serializable
-data class ClassifiedHost(
-    val host: String,
-    val domainClass: DomainClass
-)
-
 /** Single source of truth for risk score thresholds across scanner, filters, and UI badges. */
 object RiskThresholds {
     const val HIGH_RISK_SCORE = 15
@@ -108,7 +102,8 @@ data class AppAuditResult(
     val scoreReasons: Map<String, Int>,
     val recommendations: List<Recommendation>,
     val endpointsTruncated: Boolean = false,
-    val lastUpdateTime: Long = 0L
+    val lastUpdateTime: Long = 0L,
+    val rulesVersion: Int = 1
 ) {
     val allUploadHosts: List<String>
         get() = (trackerHosts + reviewHosts + functionalHosts).distinct().sorted()

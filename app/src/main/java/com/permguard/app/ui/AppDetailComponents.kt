@@ -71,7 +71,9 @@ import com.permguard.app.data.StatsRange
 import com.permguard.app.model.AppMetaInfo
 import com.permguard.app.model.AppPermState
 import com.permguard.app.model.InstalledAppInfo
+import com.permguard.app.noir.ActionType
 import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.Recommendation
 import com.permguard.app.noir.RiskThresholds
 import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.model.PermCatalog
@@ -295,6 +297,7 @@ internal fun PrivacyAuditSheet(
     audit: AppAuditResult?,
     isScanning: Boolean,
     isEnabled: Boolean,
+    canUseSystemHooks: Boolean = true,
     scopeState: ScopeCheckState,
     scopeCliAvailable: Boolean,
     blockedDomains: Set<String>,
@@ -302,6 +305,7 @@ internal fun PrivacyAuditSheet(
     onRescan: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onAddToScope: () -> Unit,
+    onApplyRecommendation: (Recommendation) -> Unit = {},
     onBlockDomains: (Collection<String>) -> Unit,
     onRemoveBlocked: (String) -> Unit,
     onAddAllowed: (String) -> Unit,
@@ -312,6 +316,10 @@ internal fun PrivacyAuditSheet(
     val accent = PermPalette.accent(isDark)
     var newBlockDomain by remember(pkg) { mutableStateOf("") }
     var newAllowDomain by remember(pkg) { mutableStateOf("") }
+    var showAllTrackers by remember(pkg) { mutableStateOf(false) }
+    var showReviewHosts by remember(pkg) { mutableStateOf(false) }
+    var showFunctionalHosts by remember(pkg) { mutableStateOf(false) }
+    var showCommandEndpoints by remember(pkg) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -351,9 +359,7 @@ internal fun PrivacyAuditSheet(
                         text = if (isScanning) "扫描中…" else "重新扫描",
                         bg = PermPalette.accentSoft(isDark),
                         textColor = accent,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable(enabled = !isScanning, onClick = onRescan)
+                        onClick = if (isScanning) null else onRescan
                     )
                 }
             }
@@ -373,13 +379,18 @@ internal fun PrivacyAuditSheet(
                             )
                             Text(
                                 text = when {
+                                    isEnabled && !canUseSystemHooks -> "规则已保存，但当前未激活 Root + 系统框架模块，暂无法生效"
                                     isEnabled && scopeState == ScopeCheckState.IN_SCOPE -> "已加入 LSPosed/Vector 作用域（重启目标应用后生效）"
                                     isEnabled && scopeState == ScopeCheckState.MISSING -> "规则已保存，但尚未加入作用域，当前暂未生效"
                                     isEnabled -> "规则已启用（请确认已在 LSPosed 勾选此应用并重启目标应用）"
                                     else -> "拦截命中的 DNS / HTTP / Socket / OkHttp 请求"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (isEnabled && scopeState == ScopeCheckState.MISSING) PermPalette.warningText(isDark) else PermPalette.textSecondary(isDark)
+                                color = if (isEnabled && (!canUseSystemHooks || scopeState == ScopeCheckState.MISSING)) {
+                                    PermPalette.warningText(isDark)
+                                } else {
+                                    PermPalette.textSecondary(isDark)
+                                }
                             )
                         }
                         IndigoSwitch(
@@ -461,6 +472,42 @@ internal fun PrivacyAuditSheet(
                             }
                         }
 
+                        if (audit.scoreReasons.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            audit.scoreReasons.entries
+                                .sortedByDescending { it.value }
+                                .take(4)
+                                .forEach { (reason, pts) ->
+                                    Text(
+                                        text = "· $reason (+$pts)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PermPalette.textSecondary(isDark)
+                                    )
+                                }
+                        }
+
+                        if (audit.dataTypes.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "疑似涉及数据类型（${audit.dataTypes.size}）",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                audit.dataTypes.forEach { dt ->
+                                    SoftPill(
+                                        text = dt.label,
+                                        bg = PermPalette.cardHigh(isDark),
+                                        textColor = PermPalette.textPrimary(isDark)
+                                    )
+                                }
+                            }
+                        }
+
                         if (audit.trackerSdks.isNotEmpty()) {
                             Spacer(Modifier.height(10.dp))
                             Text(
@@ -499,28 +546,170 @@ internal fun PrivacyAuditSheet(
                                     text = "一键全部拦截 (${audit.trackerHosts.size})",
                                     bg = accent,
                                     textColor = Color.White,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable { onBlockDomains(audit.trackerHosts) }
+                                    onClick = { onBlockDomains(audit.trackerHosts) }
                                 )
                             }
                             Spacer(Modifier.height(6.dp))
+                            val visibleTrackers = if (showAllTrackers) audit.trackerHosts else audit.trackerHosts.take(20)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                audit.trackerHosts.take(20).forEach { host ->
+                                visibleTrackers.forEach { host ->
                                     val already = host in blockedDomains
                                     SoftPill(
                                         text = if (already) "✓ $host" else "+ $host",
                                         bg = if (already) PermPalette.successContainer(isDark) else PermPalette.card(isDark),
                                         textColor = if (already) PermPalette.successText(isDark) else PermPalette.textPrimary(isDark),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .clickable {
+                                        onClick = {
+                                            if (already) onRemoveBlocked(host) else onBlockDomains(listOf(host))
+                                        }
+                                    )
+                                }
+                                val hiddenTrackers = audit.trackerHosts.size - 20
+                                if (hiddenTrackers > 0) {
+                                    SoftPill(
+                                        text = if (showAllTrackers) "收起" else "+$hiddenTrackers 更多",
+                                        bg = PermPalette.accentSoft(isDark),
+                                        textColor = accent,
+                                        onClick = { showAllTrackers = !showAllTrackers }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (audit.reviewHosts.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "待复核域名（${audit.reviewHosts.size}）",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PermPalette.textPrimary(isDark)
+                                )
+                                SoftPill(
+                                    text = if (showReviewHosts) "收起 ▴" else "展开 ▾",
+                                    bg = PermPalette.cardHigh(isDark),
+                                    textColor = PermPalette.textSecondary(isDark),
+                                    onClick = { showReviewHosts = !showReviewHosts }
+                                )
+                            }
+                            if (showReviewHosts) {
+                                Spacer(Modifier.height(6.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    audit.reviewHosts.take(30).forEach { host ->
+                                        val already = host in blockedDomains
+                                        SoftPill(
+                                            text = if (already) "✓ $host" else "+ $host",
+                                            bg = if (already) PermPalette.errorContainer(isDark) else PermPalette.card(isDark),
+                                            textColor = if (already) PermPalette.errorText(isDark) else PermPalette.textPrimary(isDark),
+                                            onClick = {
                                                 if (already) onRemoveBlocked(host) else onBlockDomains(listOf(host))
                                             }
-                                    )
+                                        )
+                                    }
+                                    if (audit.reviewHosts.size > 30) {
+                                        SoftPill(
+                                            text = "+${audit.reviewHosts.size - 30} 更多",
+                                            bg = PermPalette.cardHigh(isDark),
+                                            textColor = PermPalette.textSecondary(isDark)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (audit.functionalHosts.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "功能域名（${audit.functionalHosts.size}，建议保留）",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PermPalette.textSecondary(isDark)
+                                )
+                                SoftPill(
+                                    text = if (showFunctionalHosts) "收起 ▴" else "展开 ▾",
+                                    bg = PermPalette.cardHigh(isDark),
+                                    textColor = PermPalette.textSecondary(isDark),
+                                    onClick = { showFunctionalHosts = !showFunctionalHosts }
+                                )
+                            }
+                            if (showFunctionalHosts) {
+                                Spacer(Modifier.height(6.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    audit.functionalHosts.take(24).forEach { host ->
+                                        val whitelisted = host in allowedDomains
+                                        SoftPill(
+                                            text = if (whitelisted) "✓ $host" else host,
+                                            bg = if (whitelisted) PermPalette.successContainer(isDark) else PermPalette.cardHigh(isDark),
+                                            textColor = if (whitelisted) PermPalette.successText(isDark) else PermPalette.textSecondary(isDark),
+                                            onClick = {
+                                                if (whitelisted) onRemoveAllowed(host) else onAddAllowed(host)
+                                            }
+                                        )
+                                    }
+                                    if (audit.functionalHosts.size > 24) {
+                                        SoftPill(
+                                            text = "+${audit.functionalHosts.size - 24} 更多",
+                                            bg = PermPalette.cardHigh(isDark),
+                                            textColor = PermPalette.textSecondary(isDark)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (audit.commandEndpoints.isNotEmpty() || audit.endpointsTruncated) {
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "可疑上报接口（${audit.commandEndpoints.size}）",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PermPalette.textPrimary(isDark)
+                                )
+                                SoftPill(
+                                    text = if (showCommandEndpoints) "收起 ▴" else "展开 ▾",
+                                    bg = PermPalette.cardHigh(isDark),
+                                    textColor = PermPalette.textSecondary(isDark),
+                                    onClick = { showCommandEndpoints = !showCommandEndpoints }
+                                )
+                            }
+                            if (showCommandEndpoints) {
+                                Spacer(Modifier.height(6.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    audit.commandEndpoints.take(20).forEach { ep ->
+                                        Text(
+                                            text = ep,
+                                            style = MonoStyle.copy(fontSize = 11.sp),
+                                            color = PermPalette.textSecondary(isDark),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (audit.endpointsTruncated) {
+                                        Text(
+                                            text = "注：安装包接口较多，静态扫描已按上限截断展示部分样本。",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PermPalette.warningText(isDark)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -528,18 +717,42 @@ internal fun PrivacyAuditSheet(
                         if (audit.recommendations.isNotEmpty()) {
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "隐私整改建议",
+                                text = "隐私整改建议（支持一键应用）",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = PermPalette.textPrimary(isDark)
                             )
-                            Spacer(Modifier.height(4.dp))
-                            audit.recommendations.take(5).forEach { rec ->
-                                Text(
-                                    text = "• ${rec.action.label}：${rec.reason}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = PermPalette.textSecondary(isDark),
-                                    modifier = Modifier.padding(vertical = 2.dp)
-                                )
+                            Spacer(Modifier.height(6.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                audit.recommendations.take(6).forEach { rec ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = rec.action.label,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = PermPalette.textPrimary(isDark)
+                                            )
+                                            Text(
+                                                text = rec.reason,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = PermPalette.textSecondary(isDark),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (rec.action != ActionType.REVIEW) {
+                                            SoftPill(
+                                                text = "一键应用",
+                                                bg = PermPalette.accentSoft(isDark),
+                                                textColor = accent,
+                                                onClick = { onApplyRecommendation(rec) }
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -571,14 +784,13 @@ internal fun PrivacyAuditSheet(
                             text = "添加",
                             bg = accent,
                             textColor = Color.White,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable {
-                                    if (newBlockDomain.isNotBlank()) {
-                                        onBlockDomains(listOf(newBlockDomain))
-                                        newBlockDomain = ""
-                                    }
+                            onClick = {
+                                if (newBlockDomain.isNotBlank()) {
+                                    val valid = normalizeTrackerDomainRule(newBlockDomain) != null
+                                    onBlockDomains(listOf(newBlockDomain))
+                                    if (valid) newBlockDomain = ""
                                 }
+                            }
                         )
                     }
                     if (blockedDomains.isNotEmpty()) {
@@ -592,9 +804,7 @@ internal fun PrivacyAuditSheet(
                                     text = "$domain ×",
                                     bg = PermPalette.errorContainer(isDark),
                                     textColor = PermPalette.errorText(isDark),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable { onRemoveBlocked(domain) }
+                                    onClick = { onRemoveBlocked(domain) }
                                 )
                             }
                         }
@@ -627,14 +837,13 @@ internal fun PrivacyAuditSheet(
                             text = "放行",
                             bg = PermPalette.accentSoft(isDark),
                             textColor = accent,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable {
-                                    if (newAllowDomain.isNotBlank()) {
-                                        onAddAllowed(newAllowDomain)
-                                        newAllowDomain = ""
-                                    }
+                            onClick = {
+                                if (newAllowDomain.isNotBlank()) {
+                                    val valid = normalizeTrackerDomainRule(newAllowDomain) != null
+                                    onAddAllowed(newAllowDomain)
+                                    if (valid) newAllowDomain = ""
                                 }
+                            }
                         )
                     }
                     if (allowedDomains.isNotEmpty()) {
@@ -648,9 +857,7 @@ internal fun PrivacyAuditSheet(
                                     text = "$domain ×",
                                     bg = PermPalette.successContainer(isDark),
                                     textColor = PermPalette.successText(isDark),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable { onRemoveAllowed(domain) }
+                                    onClick = { onRemoveAllowed(domain) }
                                 )
                             }
                         }

@@ -43,9 +43,11 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -445,20 +447,29 @@ fun PrimaryPillButton(
     text: String,
     icon: ImageVector? = null,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val isDark = LocalIsDarkTheme.current
     val shape = RoundedCornerShape(999.dp)
-    val fg = PermPalette.primaryCtaText(isDark)
-    val bgColor = PermPalette.primaryCtaBg(isDark)
+    val fg = if (enabled) {
+        PermPalette.primaryCtaText(isDark)
+    } else {
+        PermPalette.textSecondary(isDark).copy(alpha = 0.65f)
+    }
+    val bgColor = if (enabled) {
+        PermPalette.primaryCtaBg(isDark)
+    } else {
+        PermPalette.cardHigh(isDark)
+    }
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = modifier
-            .liquidPressScale(interactionSource)
+            .let { base -> if (enabled) base.liquidPressScale(interactionSource) else base }
             .height(46.dp)
             .let { base ->
-                if (!isDark) {
+                if (!isDark && enabled) {
                     base.shadow(
                         elevation = 6.dp,
                         shape = shape,
@@ -474,10 +485,15 @@ fun PrimaryPillButton(
             .background(bgColor, shape)
             .border(
                 width = 0.9.dp,
-                color = if (isDark) Color.White.copy(alpha = 0.95f) else Color.White.copy(alpha = 0.28f),
+                color = when {
+                    !enabled -> if (isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.65f)
+                    isDark -> Color.White.copy(alpha = 0.95f)
+                    else -> Color.White.copy(alpha = 0.28f)
+                },
                 shape = shape
             )
             .clickable(
+                enabled = enabled,
                 interactionSource = interactionSource,
                 indication = ripple(color = fg),
                 onClick = onClick
@@ -714,7 +730,7 @@ fun PorcelainBottomDock(
             modifier = modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = if (items.size >= 6) 10.dp else 16.dp)
                 .padding(bottom = 10.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -781,7 +797,7 @@ fun PorcelainBottomDock(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp)
+            .padding(horizontal = if (items.size >= 6) 10.dp else 16.dp)
             .padding(bottom = 10.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -793,7 +809,7 @@ fun PorcelainBottomDock(
                 .background(PermPalette.navBarSurface(isDark), dockShape)
                 .border(BorderStroke(1.dp, PermPalette.specularBorderBrush(isDark)), dockShape)
                 .padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (items.size >= 6) 2.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             items.forEachIndexed { index, item ->
@@ -817,19 +833,31 @@ fun PorcelainBottomDock(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Icon(
-                            imageVector = item.icon,
-                            contentDescription = item.label,
-                            tint = contentColor,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                imageVector = item.icon,
+                                contentDescription = item.label,
+                                tint = contentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            if (item.badgeCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = 6.dp, y = (-2).dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(PermPalette.error(isDark))
+                                )
+                            }
+                        }
                         Text(
                             text = item.label,
                             color = contentColor,
                             fontSize = 11.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            overflow = TextOverflow.Clip
                         )
                     }
                 }
@@ -900,34 +928,47 @@ fun AnimatedShieldEmblem(
     val bottomColor by animateColorAsState(targetBottomColor, tween(400), label = "shieldBottom")
     val ringColor by animateColorAsState(targetRingColor, tween(400), label = "shieldRing")
 
-    val infiniteTransition = rememberInfiniteTransition(label = "shieldAmbient")
-    val ripplePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shieldRipple"
-    )
-    val breathScale by infiniteTransition.animateFloat(
-        initialValue = 0.988f,
-        targetValue = 1.012f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "shieldBreath"
-    )
-    val sheenPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shieldSheen"
-    )
+    val isAnimated = active || partial
+    val ripplePhase: Float
+    val breathScale: Float
+    val sheenPhase: Float
+    if (isAnimated) {
+        val infiniteTransition = rememberInfiniteTransition(label = "shieldAmbient")
+        val animRipple by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "shieldRipple"
+        )
+        val animBreath by infiniteTransition.animateFloat(
+            initialValue = 0.988f,
+            targetValue = 1.012f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "shieldBreath"
+        )
+        val animSheen by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 4200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "shieldSheen"
+        )
+        ripplePhase = animRipple
+        breathScale = animBreath
+        sheenPhase = animSheen
+    } else {
+        ripplePhase = 0f
+        breathScale = 1f
+        sheenPhase = 1f
+    }
 
     val tapScale = remember { Animatable(1f) }
     val tapRipple = remember { Animatable(0f) }
@@ -1630,6 +1671,7 @@ fun ModeOptionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 20.dp),

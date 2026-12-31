@@ -8,11 +8,12 @@ object Urls {
     private val PLACEHOLDER = Regex("%(?:\\d+\\$)?[sdif]")
     private val HOST = Regex("^[a-z0-9][a-z0-9.-]*[a-z0-9]$")
 
-    private val HTML_LABELS = setOf(
-        "css", "jpg", "jpeg", "png", "gif", "svg", "js", "html", "htm",
-        "text-decoration", "font-weight", "background", "margin", "padding",
-        "display", "position", "border", "width", "height", "hortcut",
-        "interpretation", "language", "recent", "world", "years"
+    private val FILE_EXT_TLDS = setOf(
+        "css", "jpg", "jpeg", "png", "gif", "svg", "js", "html", "htm", "xml", "json", "webp", "ico"
+    )
+
+    private val CSS_NOISE_LABELS = setOf(
+        "text-decoration", "font-weight", "hortcut"
     )
 
     private fun privateIpv4(host: String): Boolean = when {
@@ -42,7 +43,8 @@ object Urls {
         if (!host.contains('.')) return true
         val labels = host.split('.')
         if (labels.last().length < 2) return true
-        if (labels.any { it in HTML_LABELS }) return true
+        if (labels.last() in FILE_EXT_TLDS) return true
+        if (labels.any { it in CSS_NOISE_LABELS }) return true
         return false
     }
 

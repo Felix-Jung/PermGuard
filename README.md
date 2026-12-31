@@ -45,9 +45,9 @@
   - 24 小时 / 7 天 / 30 天前后台堆叠柱状图、单应用活动详情、高频异常提醒、系统例行事件折叠。
   - 默认仅记录拦截与伪装事件以节省电量；可在「设置 → 记录与数据 → 记录放行访问」中按需开启全量日志。
 - **应用内自动更新 & 液态玻璃界面**
-  - 内置 GitHub Releases 自动检测更新（每 12 小时静默检查），支持应用内带进度条下载 APK、`.sha256` 校验发版及一键调起系统安装器。
+  - 内置 GitHub Releases 自动检测更新（每 12 小时静默检查），支持应用内带进度条下载 APK、自动 `.sha256` 完整性校验及一键调起系统安装器。
   - Jetpack Compose + `Kyant0/backdrop` 液态玻璃风格，浅色（瓷白）/ 深色（曜石）双主题与无断层沉浸式 Edge-to-Edge。
-  - 6 页常驻 `HorizontalPager` + 可拖拽水滴感 `LiquidBottomTabs` 联动（`概览` · `应用` · `扫描` · `模板` · `记录` · `设置`），R8 混淆压缩后 Release APK 约 **3.4 MB**。
+  - 6 页常驻 `HorizontalPager` + 可拖拽水滴感 `LiquidBottomTabs` 联动（`概览` · `应用` · `扫描` · `模板` · `记录` · `设置`），R8 混淆压缩后 Release APK 约 **3.5 MB**。
 
 ---
 
@@ -102,7 +102,7 @@ keyPassword=YOUR_KEY_PASSWORD
 
 仓库内置 [build.yml](.github/workflows/build.yml)：
 - 推送到 `main` 或发起 PR 时，自动执行 `testDebugUnitTest` + `lintVitalRelease` + `assembleRelease`，并上传 `PermGuard-release-apk`（保留 30 天）。
-- 推送 `v*` 标签（或手动 `workflow_dispatch` 填写 `tag`）时，自动校验标签格式、生成 `PermGuard-vX.Y.Z-release.apk` 与 `.sha256` 校验文件并发布（已存在时通过 `--clobber` 幂等覆盖）。
+- 推送 `v*` 标签（或手动 `workflow_dispatch` 填写 `tag`）时，自动强制校验已启用正式签名、标签与 `app/build.gradle.kts` `versionName` 一致，生成 `PermGuard-vX.Y.Z-release.apk` 与 `.sha256` 校验文件并发布（已存在时通过 `--clobber` 幂等覆盖）。
 - 如需 CI 使用正式签名，在仓库 **Settings → Secrets and variables → Actions** 中添加：`PERMGUARD_KEYSTORE_BASE64`、`PERMGUARD_STORE_PASSWORD`、`PERMGUARD_KEY_ALIAS`、`PERMGUARD_KEY_PASSWORD`。
 
 ## 技术栈

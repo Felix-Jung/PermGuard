@@ -7,6 +7,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -18,6 +20,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 
 data class ReleaseInfo(
@@ -27,7 +30,8 @@ data class ReleaseInfo(
     val htmlUrl: String,
     val apkDownloadUrl: String?,
     val apkFileName: String?,
-    val apkSizeBytes: Long = 0L
+    val apkSizeBytes: Long = 0L,
+    val sha256DownloadUrl: String? = null
 )
 
 object UpdateChecker {
@@ -88,19 +92,31 @@ object UpdateChecker {
         var apkUrl: String? = null
         var apkName: String? = null
         var apkSize = 0L
+        var sha256Url: String? = null
 
         val assets = root["assets"] as? JsonArray
         if (assets != null) {
+            val allAssets = ArrayList<Triple<String, String, Long>>()
             for (elem in assets) {
                 val obj = elem as? JsonObject ?: continue
                 val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val url = (obj["browser_download_url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                if (name.endsWith(".apk", ignoreCase = true) && url.isNotEmpty()) {
-                    apkName = name
-                    apkUrl = url
-                    apkSize = (obj["size"] as? JsonPrimitive)?.longOrNull ?: 0L
-                    break
+                val size = (obj["size"] as? JsonPrimitive)?.longOrNull ?: 0L
+                if (name.isNotEmpty() && url.isNotEmpty()) {
+                    allAssets += Triple(name, url, size)
                 }
+            }
+            val apkEntry = allAssets.firstOrNull { it.first.endsWith(".apk", ignoreCase = true) }
+            if (apkEntry != null) {
+                apkName = apkEntry.first
+                apkUrl = apkEntry.second
+                apkSize = apkEntry.third
+                val exactShaName = "${apkEntry.first}.sha256"
+                sha256Url = allAssets.firstOrNull { it.first.equals(exactShaName, ignoreCase = true) }?.second
+                    ?: allAssets.firstOrNull {
+                        it.first.endsWith(".sha256", ignoreCase = true) ||
+                            it.first.endsWith(".sha256sum", ignoreCase = true)
+                    }?.second
             }
         }
 
@@ -111,7 +127,8 @@ object UpdateChecker {
             htmlUrl = htmlUrl,
             apkDownloadUrl = apkUrl,
             apkFileName = apkName,
-            apkSizeBytes = apkSize
+            apkSizeBytes = apkSize,
+            sha256DownloadUrl = sha256Url
         )
     }
 
@@ -129,9 +146,30 @@ object UpdateChecker {
         return when {
             remote.preRelease == null && current.preRelease != null -> true
             remote.preRelease != null && current.preRelease == null -> false
-            remote.preRelease != null && current.preRelease != null -> remote.preRelease > current.preRelease
+            remote.preRelease != null && current.preRelease != null ->
+                comparePreRelease(remote.preRelease, current.preRelease) > 0
             else -> false
         }
+    }
+
+    private fun comparePreRelease(a: String, b: String): Int {
+        val aParts = a.split('.')
+        val bParts = b.split('.')
+        val maxLen = maxOf(aParts.size, bParts.size)
+        for (i in 0 until maxLen) {
+            val ap = aParts.getOrNull(i) ?: return -1
+            val bp = bParts.getOrNull(i) ?: return 1
+            if (ap == bp) continue
+            val an = ap.toIntOrNull()
+            val bn = bp.toIntOrNull()
+            return when {
+                an != null && bn != null -> an.compareTo(bn)
+                an != null -> -1 // SemVer 2.0.0: numeric identifiers have lower precedence than non-numeric
+                bn != null -> 1
+                else -> ap.compareTo(bp)
+            }
+        }
+        return 0
     }
 
     private data class SemVer(
@@ -154,61 +192,125 @@ object UpdateChecker {
         context: Context,
         downloadUrl: String,
         fileName: String,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        expectedSizeBytes: Long = 0L,
+        sha256Url: String? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val updatesDir = File(context.applicationContext.cacheDir, "updates").apply { mkdirs() }
             updatesDir.listFiles()?.forEach { old ->
-                if (old.isFile && old.name.endsWith(".apk", ignoreCase = true)) {
+                if (old.isFile && (old.name.endsWith(".apk", ignoreCase = true) || old.name.endsWith(".part", ignoreCase = true))) {
                     old.delete()
                 }
             }
             val safeName = fileName.replace(Regex("""[^A-Za-z0-9._-]"""), "_")
                 .ifBlank { "PermGuard-update.apk" }
             val targetFile = File(updatesDir, safeName)
+            val partFile = File(updatesDir, "$safeName.part")
 
-            val conn = openConnectionFollowingRedirects(
-                url = downloadUrl,
-                headers = mapOf("User-Agent" to "PermGuard-Updater")
-            )
+            val digest = MessageDigest.getInstance("SHA-256")
+            var downloaded = 0L
             try {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    error("下载失败（HTTP $code）")
-                }
-                val totalBytes = conn.contentLengthLong
-                var downloaded = 0L
-                val buffer = ByteArray(16 * 1024)
-                conn.inputStream.use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0L) {
-                                onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                val conn = openConnectionFollowingRedirects(
+                    url = downloadUrl,
+                    headers = mapOf("User-Agent" to "PermGuard-Updater")
+                )
+                try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        error("下载失败（HTTP $code）")
+                    }
+                    val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSizeBytes
+                    val buffer = ByteArray(16 * 1024)
+                    conn.inputStream.use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                downloaded += read
+                                if (totalBytes > 0L) {
+                                    onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                }
                             }
+                            output.flush()
                         }
-                        output.flush()
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+
+                require(partFile.isFile && downloaded > 0L) { "下载的安装包为空" }
+                if (expectedSizeBytes > 0L && downloaded != expectedSizeBytes) {
+                    error("安装包下载不完整（预期 $expectedSizeBytes 字节，实际 $downloaded 字节）")
+                }
+
+                if (!sha256Url.isNullOrBlank()) {
+                    val expectedHex = fetchExpectedSha256(sha256Url)
+                    if (expectedHex != null) {
+                        val actualHex = digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
+                        if (!actualHex.equals(expectedHex, ignoreCase = true)) {
+                            error("安装包 SHA-256 校验失败，已中止安装")
+                        }
                     }
                 }
-            } finally {
-                conn.disconnect()
+
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+            } catch (t: Throwable) {
+                runCatching { partFile.delete() }
+                runCatching { targetFile.delete() }
+                throw t
             }
-            require(targetFile.exists() && targetFile.length() > 0L) { "下载的安装包为空" }
             onProgress(1f)
             targetFile
         }
+    }
+
+    internal fun parseSha256Text(raw: String): String? {
+        val token = raw.trim().split(Regex("\\s+")).firstOrNull()?.trim().orEmpty()
+        return if (token.length == 64 && token.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            token.lowercase(Locale.US)
+        } else {
+            null
+        }
+    }
+
+    private fun fetchExpectedSha256(sha256Url: String): String? = runCatching {
+        val conn = openConnectionFollowingRedirects(
+            url = sha256Url,
+            headers = mapOf("User-Agent" to "PermGuard-Updater")
+        )
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parseSha256Text(body)
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
+    private fun requireHttpsUrl(rawUrl: String): URL {
+        val parsed = URL(rawUrl)
+        val isLocalTest = parsed.host == "localhost" || parsed.host == "127.0.0.1"
+        if (!parsed.protocol.equals("https", ignoreCase = true) && !isLocalTest) {
+            error("仅允许通过 HTTPS 下载更新")
+        }
+        return parsed
     }
 
     private fun openConnectionFollowingRedirects(
         url: String,
         headers: Map<String, String>
     ): HttpURLConnection {
-        var currentUrl = url
+        var currentUrl = requireHttpsUrl(url).toString()
         repeat(MAX_REDIRECTS) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val parsed = requireHttpsUrl(currentUrl)
+            val conn = (parsed.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -222,7 +324,7 @@ object UpdateChecker {
                 if (location.isNullOrBlank()) {
                     error("下载重定向地址为空")
                 }
-                currentUrl = URL(URL(currentUrl), location).toString()
+                currentUrl = requireHttpsUrl(URL(parsed, location).toString()).toString()
             } else {
                 return conn
             }

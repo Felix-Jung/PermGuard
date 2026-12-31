@@ -188,7 +188,11 @@ object PrivilegedShell {
         mode: PrivilegeMode = preferredMode,
         hookActive: Boolean = false
     ): CapabilitySnapshot {
-        val rootAvail = isRootAvailable(forceRefresh = true)
+        val rootAvail = when (mode) {
+            PrivilegeMode.BASIC -> false
+            PrivilegeMode.SHIZUKU -> cachedRootAvailable == true
+            PrivilegeMode.AUTO, PrivilegeMode.ROOT -> isRootAvailable(forceRefresh = true)
+        }
         val shizukuRunning = isShizukuRunning()
         val shizukuAuth = isShizukuAuthorized()
         val backend = resolveBackendFromFlags(mode, rootAvail, shizukuAuth)
@@ -220,6 +224,21 @@ object PrivilegedShell {
         return execRootDirect(command, timeoutSec)
     }
 
+    suspend fun execRootOnlyWithStdin(
+        command: String,
+        stdinBytes: ByteArray,
+        timeoutSec: Long = 15
+    ): ShellResult {
+        val mode = preferredMode
+        if (mode == PrivilegeMode.SHIZUKU || mode == PrivilegeMode.BASIC) {
+            return ShellResult(-1, "", "当前模式（${mode.label}）未启用 Root 权限")
+        }
+        if (!isRootAvailable()) {
+            return ShellResult(-1, "", "需要 Root 权限")
+        }
+        return execRootDirectWithStdin(command, stdinBytes, timeoutSec)
+    }
+
     private suspend fun execRootDirect(command: String, timeoutSec: Long): ShellResult =
         withContext(Dispatchers.IO) {
             try {
@@ -231,6 +250,21 @@ object PrivilegedShell {
                 ShellResult(-1, "", t.message ?: "su execution failed")
             }
         }
+
+    private suspend fun execRootDirectWithStdin(
+        command: String,
+        stdinBytes: ByteArray,
+        timeoutSec: Long
+    ): ShellResult = withContext(Dispatchers.IO) {
+        try {
+            val process = ProcessBuilder("su", "-c", command)
+                .redirectErrorStream(false)
+                .start()
+            awaitProcess(process, timeoutSec, stdinBytes)
+        } catch (t: Throwable) {
+            ShellResult(-1, "", t.message ?: "su execution failed")
+        }
+    }
 
     private suspend fun execShizukuDirect(command: String, timeoutSec: Long): ShellResult =
         withContext(Dispatchers.IO) {
@@ -244,11 +278,28 @@ object PrivilegedShell {
                     ?: return@withContext ShellResult(-1, "", "Shizuku process creation failed")
                 awaitProcess(process, timeoutSec)
             } catch (t: Throwable) {
-                ShellResult(-1, "", t.message ?: "Shizuku execution failed")
+                val rootCause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                ShellResult(-1, "", rootCause.message ?: rootCause.javaClass.simpleName)
             }
         }
 
-    private suspend fun awaitProcess(process: Process, timeoutSec: Long): ShellResult = coroutineScope {
+    private suspend fun awaitProcess(
+        process: Process,
+        timeoutSec: Long,
+        stdinBytes: ByteArray? = null
+    ): ShellResult = coroutineScope {
+        val stdinDeferred = if (stdinBytes != null) {
+            async(Dispatchers.IO) {
+                runCatching {
+                    process.outputStream.use { out ->
+                        out.write(stdinBytes)
+                        out.flush()
+                    }
+                }
+            }
+        } else {
+            null
+        }
         val stdoutDeferred = async(Dispatchers.IO) {
             runCatching { process.inputStream.bufferedReader().use { it.readText() }.trim() }.getOrDefault("")
         }
@@ -262,11 +313,16 @@ object PrivilegedShell {
 
         if (!finished) {
             runCatching { process.destroyForcibly() }
+            runCatching { process.outputStream.close() }
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+            stdinDeferred?.cancel()
             stdoutDeferred.cancel()
             stderrDeferred.cancel()
             return@coroutineScope ShellResult(-1, "", "Command timed out")
         }
 
+        stdinDeferred?.await()
         val stdout = stdoutDeferred.await()
         val stderr = stderrDeferred.await()
         val code = runCatching { process.exitValue() }.getOrDefault(-1)

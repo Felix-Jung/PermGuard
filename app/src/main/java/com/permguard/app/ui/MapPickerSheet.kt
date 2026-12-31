@@ -24,14 +24,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -63,6 +65,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -80,7 +83,8 @@ import com.permguard.app.model.GeoCoordConverter
 import com.permguard.app.model.GeoPoint
 import com.permguard.app.model.MapTileSource
 import com.permguard.app.model.PermMode
-import com.permguard.app.root.RootShell
+import com.permguard.app.root.ActiveBackend
+import com.permguard.app.root.PrivilegedShell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -108,12 +112,21 @@ private fun locationProviderPriority(provider: String): Int = when (provider.low
     else -> 4
 }
 
-private suspend fun queryCurrentDeviceLocationWgs84(): GeoPoint? {
-    val result = RootShell.exec(
+private sealed interface DeviceLocationResult {
+    data class Found(val point: GeoPoint) : DeviceLocationResult
+    data object NoPermission : DeviceLocationResult
+    data object Unavailable : DeviceLocationResult
+}
+
+private suspend fun queryCurrentDeviceLocationWgs84(): DeviceLocationResult {
+    if (PrivilegedShell.resolveActiveBackend() == ActiveBackend.NONE) {
+        return DeviceLocationResult.NoPermission
+    }
+    val result = PrivilegedShell.exec(
         "dumpsys location | grep -E 'last location=Location\\[' | head -n 12",
         timeoutSec = 5
     )
-    if (result.stdout.isBlank()) return null
+    if (result.stdout.isBlank()) return DeviceLocationResult.Unavailable
     val candidates = DUMPSYS_LOCATION_REGEX.findAll(result.stdout).mapNotNull { m ->
         val provider = m.groupValues[1]
         val lat = m.groupValues[2].toDoubleOrNull() ?: return@mapNotNull null
@@ -122,8 +135,8 @@ private suspend fun queryCurrentDeviceLocationWgs84(): GeoPoint? {
         if (lat == 0.0 && lng == 0.0) return@mapNotNull null
         Triple(locationProviderPriority(provider), lat, lng)
     }.toList()
-    val best = candidates.minByOrNull { it.first } ?: return null
-    return GeoPoint(best.second, best.third)
+    val best = candidates.minByOrNull { it.first } ?: return DeviceLocationResult.Unavailable
+    return DeviceLocationResult.Found(GeoPoint(best.second, best.third))
 }
 
 private data class MapCityJump(
@@ -248,6 +261,8 @@ fun MapPickerSheet(
     var locateStatusText by remember { mutableStateOf<String?>(null) }
 
     var searchQuery by remember { mutableStateOf("") }
+    var searchTrigger by remember { mutableIntStateOf(0) }
+    var lastImmediateTrigger by remember { mutableIntStateOf(0) }
     var searchResults by remember { mutableStateOf<List<PlaceSearchResult>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
     var hasSearchedEmpty by remember { mutableStateOf(false) }
@@ -258,6 +273,11 @@ fun MapPickerSheet(
     }
     var isResolvingFooter by remember { mutableStateOf(false) }
 
+    LaunchedEffect(Unit) {
+        MapTileMemoryCache.clearFailed()
+        tileTick++
+    }
+
     LaunchedEffect(locateStatusText) {
         if (locateStatusText != null) {
             delay(3500)
@@ -265,7 +285,7 @@ fun MapPickerSheet(
         }
     }
 
-    LaunchedEffect(searchQuery) {
+    LaunchedEffect(searchQuery, searchTrigger) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
             searchResults = emptyList()
@@ -275,7 +295,11 @@ fun MapPickerSheet(
         }
         isSearching = true
         hasSearchedEmpty = false
-        delay(450)
+        if (searchTrigger == lastImmediateTrigger) {
+            delay(450)
+        } else {
+            lastImmediateTrigger = searchTrigger
+        }
         val results = runCatching { PlaceNameResolver.search(context, q, limit = 6) }.getOrDefault(emptyList())
         searchResults = results.take(5)
         isSearching = false
@@ -405,6 +429,10 @@ fun MapPickerSheet(
         label = "mapPinLift"
     )
 
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+    val mapViewportHeight = (screenHeightDp * 0.44f).coerceIn(220.dp, 360.dp)
+    val pinPath = remember { Path() }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -417,6 +445,8 @@ fun MapPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -472,20 +502,10 @@ fun MapPickerSheet(
                         bg = accent,
                         textColor = Color.White,
                         onClick = {
-                            val q = searchQuery.trim()
-                            if (q.isNotEmpty()) {
+                            if (searchQuery.isNotBlank()) {
                                 focusManager.clearFocus()
                                 keyboardController?.hide()
-                                isSearching = true
-                                hasSearchedEmpty = false
-                                scope.launch {
-                                    val results = runCatching {
-                                        PlaceNameResolver.search(context, q, limit = 6)
-                                    }.getOrDefault(emptyList())
-                                    searchResults = results.take(5)
-                                    isSearching = false
-                                    hasSearchedEmpty = results.isEmpty()
-                                }
+                                searchTrigger++
                             }
                         }
                     )
@@ -538,10 +558,9 @@ fun MapPickerSheet(
                             wgsLng = city.wgsLng
                             zoom = 13
                             pinchScale = 1f
-                            if (tileSource != city.suggestedSource &&
-                                GeoCoordConverter.isOutOfChina(city.wgsLat, city.wgsLng)
-                            ) {
-                                tileSource = MapTileSource.OSM
+                            if (tileSource != city.suggestedSource) {
+                                tileSource = city.suggestedSource
+                                hasLoadFailure = false
                             }
                             tileTick++
                         }
@@ -557,7 +576,8 @@ fun MapPickerSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(380.dp)
+                    .heightIn(min = 220.dp, max = 360.dp)
+                    .height(mapViewportHeight)
                     .clip(mapShape)
                     .background(placeholderBg, mapShape)
                     .border(1.dp, PermPalette.specularBorderBrush(isDark), mapShape)
@@ -692,7 +712,9 @@ fun MapPickerSheet(
                     // Sculpted teardrop pin resting tip on exact center
                     Canvas(
                         modifier = Modifier
-                            .offset(y = (-18).dp - pinLift)
+                            .graphicsLayer {
+                                translationY = (-18.dp - pinLift).toPx()
+                            }
                             .size(34.dp, 40.dp)
                     ) {
                         val cx = size.width / 2f
@@ -700,30 +722,29 @@ fun MapPickerSheet(
                         val headCy = r + 2.dp.toPx()
                         val tipY = size.height - 2.dp.toPx()
 
-                        val pinPath = Path().apply {
-                            moveTo(cx, tipY)
-                            cubicTo(
-                                cx - r * 0.25f, tipY - r * 0.65f,
-                                cx - r, headCy + r * 0.55f,
-                                cx - r, headCy
-                            )
-                            cubicTo(
-                                cx - r, headCy - r * 0.58f,
-                                cx - r * 0.58f, headCy - r,
-                                cx, headCy - r
-                            )
-                            cubicTo(
-                                cx + r * 0.58f, headCy - r,
-                                cx + r, headCy - r * 0.58f,
-                                cx + r, headCy
-                            )
-                            cubicTo(
-                                cx + r, headCy + r * 0.55f,
-                                cx + r * 0.25f, tipY - r * 0.65f,
-                                cx, tipY
-                            )
-                            close()
-                        }
+                        pinPath.reset()
+                        pinPath.moveTo(cx, tipY)
+                        pinPath.cubicTo(
+                            cx - r * 0.25f, tipY - r * 0.65f,
+                            cx - r, headCy + r * 0.55f,
+                            cx - r, headCy
+                        )
+                        pinPath.cubicTo(
+                            cx - r, headCy - r * 0.58f,
+                            cx - r * 0.58f, headCy - r,
+                            cx, headCy - r
+                        )
+                        pinPath.cubicTo(
+                            cx + r * 0.58f, headCy - r,
+                            cx + r, headCy - r * 0.58f,
+                            cx + r, headCy
+                        )
+                        pinPath.cubicTo(
+                            cx + r, headCy + r * 0.55f,
+                            cx + r * 0.25f, tipY - r * 0.65f,
+                            cx, tipY
+                        )
+                        pinPath.close()
                         drawPath(pinPath, color = Color(0xFF4353E8))
                         drawCircle(color = Color.White, radius = r * 0.42f, center = Offset(cx, headCy))
                     }
@@ -856,28 +877,36 @@ fun MapPickerSheet(
                             isLocating = true
                             locateStatusText = null
                             scope.launch {
-                                val found = runCatching { queryCurrentDeviceLocationWgs84() }.getOrNull()
+                                val locResult = runCatching { queryCurrentDeviceLocationWgs84() }
+                                    .getOrDefault(DeviceLocationResult.Unavailable)
                                 isLocating = false
-                                if (found != null) {
-                                    manualPlaceOverride = null
-                                    tileSource = if (GeoCoordConverter.isOutOfChina(found.lat, found.lng)) {
-                                        MapTileSource.OSM
-                                    } else {
-                                        MapTileSource.AMAP
+                                when (locResult) {
+                                    is DeviceLocationResult.Found -> {
+                                        val found = locResult.point
+                                        manualPlaceOverride = null
+                                        tileSource = if (GeoCoordConverter.isOutOfChina(found.lat, found.lng)) {
+                                            MapTileSource.OSM
+                                        } else {
+                                            MapTileSource.AMAP
+                                        }
+                                        wgsLat = found.lat
+                                        wgsLng = found.lng
+                                        zoom = 15
+                                        pinchScale = 1f
+                                        hasLoadFailure = false
+                                        tileTick++
+                                        locateStatusText = if (isGlobalFakeLocationEnabled) {
+                                            "已获取系统坐标（如已开全局模拟请先关闭）"
+                                        } else {
+                                            "已定位到当前位置"
+                                        }
                                     }
-                                    wgsLat = found.lat
-                                    wgsLng = found.lng
-                                    zoom = 15
-                                    pinchScale = 1f
-                                    hasLoadFailure = false
-                                    tileTick++
-                                    locateStatusText = if (isGlobalFakeLocationEnabled) {
-                                        "已获取系统坐标（如已开全局模拟请先关闭）"
-                                    } else {
-                                        "已定位到当前位置"
+                                    DeviceLocationResult.NoPermission -> {
+                                        locateStatusText = "需要 Root 或 Shizuku 权限以读取当前位置"
                                     }
-                                } else {
-                                    locateStatusText = "暂无最近定位记录，请先手动拖动选点"
+                                    DeviceLocationResult.Unavailable -> {
+                                        locateStatusText = "暂无最近定位记录，请先手动拖动选点"
+                                    }
                                 }
                             }
                         }

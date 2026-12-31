@@ -405,7 +405,7 @@ private val LightColors = lightColorScheme(
     surfaceContainer = Color(0xFFEAF0FB),
     surfaceContainerHigh = Color(0xFFE0E8F7),
     surfaceContainerHighest = Color(0xFFDCE2EE),
-    outline = Color(0xE6FFFFFF),
+    outline = Color(0xFF94A3B8),
     outlineVariant = Color(0x183B5BDB)
 )
 

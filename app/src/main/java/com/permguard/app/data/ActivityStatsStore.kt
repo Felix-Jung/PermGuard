@@ -245,23 +245,32 @@ object ActivityStatsStore {
         }
     }
 
-    fun clearStats(context: Context) {
+    fun clearStats(context: Context, includeNoirScan: Boolean = true) {
         runCatching {
             val dir = context.applicationContext.filesDir
             File(dir, FILE_NAME_V2).delete()
             File(dir, "$FILE_NAME_V2.tmp").delete()
             File(dir, "activity_stats.json").delete()
+            HookEventArchive.clear(context)
+            if (includeNoirScan) {
+                com.permguard.app.noir.NoirScanStore.clear(context)
+            }
         }
     }
 
     fun getLocalDataSizeBytes(context: Context): Long {
         return runCatching {
             val dir = context.applicationContext.filesDir
-            listOf("permguard_config.json", "undo_history.json", FILE_NAME_V2)
-                .sumOf { name ->
-                    val f = File(dir, name)
-                    if (f.isFile) f.length() else 0L
-                }
+            listOf(
+                "permguard_config.json",
+                "undo_history.json",
+                FILE_NAME_V2,
+                HookEventArchive.FILE_NAME,
+                com.permguard.app.noir.NoirScanStore.FILE_NAME
+            ).sumOf { name ->
+                val f = File(dir, name)
+                if (f.isFile) f.length() else 0L
+            }
         }.getOrDefault(0L)
     }
 
@@ -735,13 +744,13 @@ object ActivityStatsStore {
     }
 
     private fun categoryForOp(op: String): PermCategory {
-        if (op == "ANDROID_ID") return PermCategory.PRIVACY
-        return PermCatalog.BY_OP[op]?.category ?: PermCategory.BEHAVIOR
+        val norm = PermCatalog.normalizeOpName(op)
+        if (norm == "ANDROID_ID" || norm == "TRACKER_BLOCK") return PermCategory.PRIVACY
+        return PermCatalog.BY_OP[norm]?.category ?: PermCategory.BEHAVIOR
     }
 
     private fun displayOpLabel(op: String): String {
-        if (op == "ANDROID_ID") return "设备标识 (Android ID)"
-        return PermCatalog.BY_OP[op]?.label ?: op
+        return PermCatalog.labelForOp(op)
     }
 
     private fun computePeriodStatsFromV2(

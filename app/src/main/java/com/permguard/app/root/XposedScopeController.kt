@@ -92,6 +92,8 @@ object XposedScopeController {
         modulePkg: String = MODULE_PKG,
         forceStop: Boolean = true
     ): String? {
+        val safeModule = modulePkg.trim()
+        if (safeModule.isEmpty() || !SAFE_PKG_REGEX.matches(safeModule)) return null
         val safePkgs = pkgs.map { it.trim() }
             .filter {
                 it.isNotEmpty() &&
@@ -103,7 +105,7 @@ object XposedScopeController {
             .distinct()
         if (safePkgs.isEmpty()) return null
         val args = safePkgs.joinToString(" ") { "$it/0" }
-        val base = "$CLI_PATH scope add $modulePkg $args"
+        val base = "$CLI_PATH scope add $safeModule $args"
         if (!forceStop) return base
         val stops = safePkgs.joinToString(" && ") { "(am force-stop $it 2>/dev/null || true)" }
         return "$base && $stops"
@@ -116,10 +118,14 @@ object XposedScopeController {
         if (PrivilegedShell.resolveActiveBackend() != ActiveBackend.ROOT) {
             return XposedScopeStatus(canInspect = false, cliAvailable = false)
         }
+        val safeModule = modulePkg.trim()
+        if (safeModule.isEmpty() || !SAFE_PKG_REGEX.matches(safeModule)) {
+            return XposedScopeStatus(canInspect = false, cliAvailable = false)
+        }
 
         // 1. Prefer Vector / LSPosed CLI when present
         val cliCheck = RootShell.execRootOnly(
-            "if [ -x $CLI_PATH ]; then $CLI_PATH scope ls --json $modulePkg 2>/dev/null || $CLI_PATH scope ls $modulePkg 2>/dev/null; else echo '__NO_CLI__'; fi",
+            "if [ -x $CLI_PATH ]; then $CLI_PATH scope ls --json $safeModule 2>/dev/null || $CLI_PATH scope ls $safeModule 2>/dev/null; else echo '__NO_CLI__'; fi",
             timeoutSec = 8
         )
         if (cliCheck.isSuccess && !cliCheck.stdout.contains("__NO_CLI__")) {
@@ -142,7 +148,9 @@ object XposedScopeController {
     private suspend fun readScopeFromSqliteDb(context: Context, modulePkg: String): Set<String>? =
         withContext(Dispatchers.IO) {
             val cacheDir = context.applicationContext.cacheDir
-            val probeBase = File(cacheDir, "lspd_scope_probe.db")
+            val probeBase = runCatching {
+                File.createTempFile("lspd_scope_", ".db", cacheDir)
+            }.getOrElse { return@withContext null }
             val sidecars = listOf("", "-wal", "-shm", "-journal")
             val probePath = probeBase.absolutePath
             val uid = Process.myUid()
@@ -166,7 +174,9 @@ object XposedScopeController {
                 }
 
                 val out = LinkedHashSet<String>()
-                SQLiteDatabase.openDatabase(probePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                // Open private temp copy READWRITE so SQLite can recover WAL sidecars cleanly, then enforce query_only.
+                SQLiteDatabase.openDatabase(probePath, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                    runCatching { db.rawQuery("PRAGMA query_only = ON", null).use { } }
                     val sql = """
                         SELECT s.app_pkg_name
                         FROM modules m

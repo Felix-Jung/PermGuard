@@ -911,6 +911,7 @@ object PermIcons {
             "PROJECT_MEDIA" -> EyeOff
             "WRITE_SETTINGS" -> Tune
             "ANDROID_ID", "SPOOF_ANDROID_ID" -> Fingerprint
+            "TRACKER_BLOCK" -> ShieldAlert
             else -> ShieldCheck
         }
     }

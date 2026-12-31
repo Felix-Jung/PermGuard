@@ -140,10 +140,11 @@ fun SettingsScreen(
     var showUndoSheet by remember { mutableStateOf(false) }
     var showBackupSheet by remember { mutableStateOf(false) }
 
+    val systemHookKeys = remember { setOf("appops", "applist", "clipboard", "location", "android_id") }
     val activeHooks = remember(state.hookStatus.hooks) {
-        state.hookStatus.hooks.values.count { it.startsWith("ok", ignoreCase = true) }
+        systemHookKeys.count { key -> state.hookStatus.hooks[key]?.startsWith("ok", ignoreCase = true) == true }
     }
-    val totalHooks = 5
+    val totalHooks = systemHookKeys.size
 
     val currentPrivilegeMode = remember(state.config.privilegeMode) {
         PrivilegeMode.fromWire(state.config.privilegeMode)
@@ -546,7 +547,7 @@ fun SettingsScreen(
                         iconTint = ModeColors.pillTextFor(PermMode.IGNORE, isDark),
                         iconBg = ModeColors.pillBgFor(PermMode.IGNORE, isDark),
                         title = "本地数据与清理",
-                        subtitle = "点此清空历史统计与拦截日志",
+                        subtitle = "点此清空历史统计、拦截日志与扫描缓存",
                         trailing = {
                             SoftPill(
                                 text = formatLocalDataSize(state.localDataSizeBytes),
@@ -691,7 +692,7 @@ fun SettingsScreen(
                         iconTint = ModeColors.pillTextFor(PermMode.DENY, isDark),
                         iconBg = ModeColors.pillBgFor(PermMode.DENY, isDark),
                         title = "重置全部规则为默认",
-                        subtitle = "清空所有应用权限、防火墙与伪装开关",
+                        subtitle = "清空所有应用权限、追踪黑洞、防火墙与伪装开关",
                         trailing = {
                             SoftPill(
                                 text = "重置",
@@ -991,7 +992,7 @@ fun SettingsScreen(
             },
             text = {
                 Text(
-                    text = "将清除所有历史行为统计（7天/30天趋势与排行）及拦截记录，不会影响已配置的权限规则与自定义模板。",
+                    text = "将清除所有历史行为统计（7天/30天趋势与排行）、拦截记录及 NOIR 隐私扫描缓存，不会影响已配置的权限规则与自定义模板。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = PermPalette.textSecondary(isDark)
                 )
@@ -1031,7 +1032,7 @@ fun SettingsScreen(
             },
             text = {
                 Text(
-                    text = "此操作将清空所有应用的权限规则、Wi-Fi/流量防火墙规则、虚拟定位以及设备 ID 伪装开关（重置前会自动记录快照，仍可在「变更记录与撤销」中恢复）。",
+                    text = "此操作将清空所有应用的权限规则、NOIR 追踪域名黑洞与白名单、Wi-Fi/流量防火墙规则、虚拟定位以及设备 ID 伪装开关（重置前会自动记录快照，仍可在「变更记录与撤销」中恢复）。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = PermPalette.textSecondary(isDark)
                 )

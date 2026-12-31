@@ -72,6 +72,10 @@ import com.permguard.app.model.PermSpec
 import com.permguard.app.model.PermTemplate
 import java.util.UUID
 
+private val TEMPLATE_OP_ORDER_MAP: Map<String, Int> by lazy {
+    PermCatalog.ALL_SPECS.mapIndexed { idx, spec -> spec.op to idx }.toMap()
+}
+
 @Suppress("UNUSED_PARAMETER")
 @Composable
 fun TemplatesScreen(
@@ -204,9 +208,10 @@ fun TemplatesScreen(
                     },
                     onFork = {
                         isEditingNew = true
+                        val baseName = tpl.name.substringBefore("（").trim().ifBlank { tpl.name.trim().ifBlank { "自定义模板" } }
                         editingTemplate = PermTemplate(
                             id = "custom_${UUID.randomUUID().toString().take(8)}",
-                            name = "${tpl.name.substringBefore("（")} 副本",
+                            name = "$baseName 副本",
                             description = tpl.description,
                             builtIn = false,
                             rules = tpl.rules
@@ -363,8 +368,7 @@ private fun TemplateBentoCard(
     }
 
     val sortedRules = remember(template.rules) {
-        val orderMap = PermCatalog.ALL_SPECS.mapIndexed { idx, spec -> spec.op to idx }.toMap()
-        template.rules.entries.sortedBy { orderMap[it.key] ?: Int.MAX_VALUE }
+        template.rules.entries.sortedBy { TEMPLATE_OP_ORDER_MAP[it.key] ?: Int.MAX_VALUE }
     }
 
     BentoCard(contentPadding = PaddingValues(16.dp)) {

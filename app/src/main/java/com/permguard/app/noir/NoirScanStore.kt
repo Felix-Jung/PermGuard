@@ -10,7 +10,7 @@ import java.io.File
  */
 object NoirScanStore {
 
-    private const val FILE_NAME = "noir_scan_v1.json"
+    internal const val FILE_NAME = "noir_scan_v1.json"
     private const val MAX_HISTORY = 10
 
     private val json = Json {
@@ -19,30 +19,46 @@ object NoirScanStore {
     }
 
     fun load(context: Context): ScanSummary? = runCatching {
-        val file = File(context.filesDir, FILE_NAME)
+        val file = File(context.applicationContext.filesDir, FILE_NAME)
         if (!file.isFile) return@runCatching null
-        json.decodeFromString(ScanSummary.serializer(), file.readText())
+        json.decodeFromString(ScanSummary.serializer(), file.readText(Charsets.UTF_8))
     }.getOrNull()
 
     fun save(context: Context, summary: ScanSummary) {
         runCatching {
-            val target = File(context.filesDir, FILE_NAME)
-            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
-            tmp.writeText(json.encodeToString(ScanSummary.serializer(), summary))
+            val dir = context.applicationContext.filesDir
+            val target = File(dir, FILE_NAME)
+            val tmp = File(dir, "$FILE_NAME.tmp")
+            val encoded = json.encodeToString(ScanSummary.serializer(), summary)
+            tmp.writeText(encoded, Charsets.UTF_8)
             if (!tmp.renameTo(target)) {
-                target.writeText(tmp.readText())
+                target.writeText(encoded, Charsets.UTF_8)
                 tmp.delete()
             }
         }
     }
 
     fun clear(context: Context) {
-        runCatching { File(context.filesDir, FILE_NAME).delete() }
+        val dir = context.applicationContext.filesDir
+        runCatching { File(dir, FILE_NAME).delete() }
+        runCatching { File(dir, "$FILE_NAME.tmp").delete() }
     }
 
-    /** Merges a freshly scanned single app into an existing summary (null if no summary yet). */
+    /**
+     * Merges a freshly scanned single app into an existing summary, or creates a minimal
+     * persisted summary if no full-device scan has been run yet.
+     */
     fun upsert(summary: ScanSummary?, audit: AppAuditResult): ScanSummary? {
-        if (summary == null) return null
+        if (summary == null) {
+            return ScanSummary(
+                scannedAtMillis = System.currentTimeMillis(),
+                totalPackagesOnDevice = 1,
+                candidatePackages = 1,
+                highRiskCount = if (audit.score >= RiskThresholds.HIGH_RISK_SCORE) 1 else 0,
+                uniqueTrackerDomains = audit.trackerHosts.distinct().sorted(),
+                apps = listOf(audit)
+            )
+        }
         val sorted = (summary.apps.filterNot { it.pkg == audit.pkg } + audit).sortedWith(
             compareByDescending<AppAuditResult> { it.score }
                 .thenByDescending { it.trackerHosts.size }

@@ -1,11 +1,7 @@
 package com.permguard.app.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -29,22 +25,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -77,7 +68,6 @@ import androidx.compose.ui.unit.sp
 import com.permguard.app.R
 import com.permguard.app.data.PlaceInfo
 import com.permguard.app.data.PlaceNameResolver
-import com.permguard.app.data.UndoEntry
 import com.permguard.app.model.InstalledAppInfo
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermMode
@@ -158,22 +148,15 @@ fun OverviewScreen(
     state: MainUiState,
     onRefresh: () -> Unit,
     onSyncNow: () -> Unit,
-    onQuickHarden: () -> Unit,
     onApplyTemplateToPackages: (PermTemplate, List<String>) -> Unit,
     onToggleAutoNewApp: (Boolean, String) -> Unit,
     onToggleStrictBg: (Boolean) -> Unit,
     onToggleMotionPrecision: (Boolean) -> Unit,
     onUpdateFakeLocation: (Boolean, Double, Double) -> Unit,
-    onToggleLogAll: (Boolean) -> Unit,
-    onSetThemeMode: (String) -> Unit,
     onSetPrivilegeMode: (PrivilegeMode) -> Unit,
     onRequestRoot: () -> Unit,
     onRequestShizukuAuth: () -> Unit,
     onOpenOnboarding: () -> Unit,
-    onUndoChange: (UndoEntry) -> Unit,
-    onClearUndoHistory: () -> Unit,
-    onExportJson: () -> String,
-    onImportJson: (String) -> Unit,
     onGoApps: () -> Unit,
     onGoLogs: () -> Unit,
     onOpenApp: (String) -> Unit,
@@ -189,9 +172,7 @@ fun OverviewScreen(
     var showMotionSheet by remember { mutableStateOf(false) }
     var showLocationSheet by remember { mutableStateOf(false) }
     var showMapPickerSheet by remember { mutableStateOf(false) }
-    var showBackupSheet by remember { mutableStateOf(false) }
     var showPrivilegeModeSheet by remember { mutableStateOf(false) }
-    var showUndoSheet by remember { mutableStateOf(false) }
 
     val caps = state.capabilities
     val hookActive = caps.hookActive
@@ -1044,6 +1025,39 @@ fun OverviewScreen(
                     }
                 }
 
+                GroupedSection(title = "应用进程引擎") {
+                    val sensorReady = caps.canManageAppOps || caps.canUseSystemHooks
+                    SettingsRow(
+                        title = "防摇一摇传感器拦截",
+                        trailingText = when {
+                            state.config.motionSensorPrecisionOnly && caps.canUseSystemHooks -> "精细过滤"
+                            state.config.motionSensorPrecisionOnly -> "需框架模块"
+                            caps.canManageAppOps -> "通用静音"
+                            else -> "未就绪"
+                        },
+                        trailingColor = if (sensorReady) {
+                            ModeColors.pillTextFor(PermMode.ALLOW, isDark)
+                        } else {
+                            PermPalette.textSecondary(isDark)
+                        }
+                    )
+                    HairlineDivider()
+                    val activeTrackers = state.activeTrackerPackages.size
+                    SettingsRow(
+                        title = "NOIR 追踪域名黑洞",
+                        trailingText = if (caps.canUseSystemHooks) {
+                            if (activeTrackers > 0) "$activeTrackers 款生效中" else "已就绪"
+                        } else {
+                            "需框架模块"
+                        },
+                        trailingColor = if (caps.canUseSystemHooks) {
+                            ModeColors.pillTextFor(PermMode.ALLOW, isDark)
+                        } else {
+                            PermPalette.textSecondary(isDark)
+                        }
+                    )
+                }
+
                 GroupedSection {
                     if (unprotectedCount > 0 && state.thirdPartyAppCount > 0) {
                         SettingsRow(
@@ -1431,7 +1445,7 @@ fun OverviewScreen(
                                 onClick = {
                                     latInput = String.format(Locale.US, "%.4f", preset.lat)
                                     lngInput = String.format(Locale.US, "%.4f", preset.lng)
-                                    onUpdateFakeLocation(true, preset.lat, preset.lng)
+                                    onUpdateFakeLocation(state.config.fakeLocationEnabled, preset.lat, preset.lng)
                                     showLocationSheet = false
                                 },
                                 modifier = Modifier.weight(1f)
@@ -1477,7 +1491,7 @@ fun OverviewScreen(
                             if (lat == null || lng == null || lat !in -90.0..90.0 || lng !in -180.0..180.0) {
                                 parseError = "请输入有效的经纬度数字"
                             } else {
-                                onUpdateFakeLocation(true, lat, lng)
+                                onUpdateFakeLocation(state.config.fakeLocationEnabled, lat, lng)
                                 showLocationSheet = false
                             }
                         },
@@ -1497,7 +1511,7 @@ fun OverviewScreen(
             onDismiss = { showMapPickerSheet = false },
             onConfirm = { lat, lng ->
                 showMapPickerSheet = false
-                onUpdateFakeLocation(true, lat, lng)
+                onUpdateFakeLocation(state.config.fakeLocationEnabled, lat, lng)
             }
         )
     }
@@ -1643,230 +1657,6 @@ fun OverviewScreen(
                         )
                         if (idx < capRows.lastIndex) HairlineDivider()
                     }
-                }
-            }
-        }
-    }
-
-    // Sheet 7: Undo History Sheet
-    if (showUndoSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showUndoSheet = false },
-            sheetState = sheetState,
-            containerColor = PermPalette.glassSheet(isDark),
-            dragHandle = {
-                BottomSheetDefaults.DragHandle(color = PermPalette.textSecondary(isDark).copy(alpha = 0.35f))
-            }
-        ) {
-            EnableSheetWindowBlur()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "变更记录与撤销",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = PermPalette.textPrimary(isDark)
-                        )
-                        Text(
-                            text = "误调权限、模板或网络规则后可一键还原",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                            color = PermPalette.textSecondary(isDark)
-                        )
-                    }
-                    if (state.undoEntries.isNotEmpty()) {
-                        SoftPill(
-                            text = "清空",
-                            bg = ModeColors.pillBgFor(PermMode.DENY, isDark),
-                            textColor = ModeColors.pillTextFor(PermMode.DENY, isDark),
-                            onClick = onClearUndoHistory
-                        )
-                    }
-                }
-
-                if (state.undoEntries.isEmpty()) {
-                    InsetTile(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(20.dp)
-                    ) {
-                        Text(
-                            text = "暂无变更记录",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = PermPalette.textPrimary(isDark)
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "当你修改权限、套用模板、开关虚拟定位或禁网时，系统会自动留下快照供随时撤销。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PermPalette.textSecondary(isDark)
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 380.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(state.undoEntries, key = { it.id }) { entry ->
-                            InsetTile(
-                                modifier = Modifier.fillMaxWidth(),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.summary,
-                                            style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.5.sp),
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = PermPalette.textPrimary(isDark),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(entry.ts)),
-                                            style = MonoStyle.copy(fontSize = 11.sp),
-                                            color = PermPalette.textSecondary(isDark)
-                                        )
-                                    }
-                                    SoftPill(
-                                        text = "撤销",
-                                        bg = PermPalette.accentSoft(isDark),
-                                        textColor = accent,
-                                        onClick = { onUndoChange(entry) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Sheet 5: Backup & Restore
-    if (showBackupSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        var importText by remember { mutableStateOf("") }
-        var backupNotice by remember { mutableStateOf<String?>(null) }
-
-        ModalBottomSheet(
-            onDismissRequest = { showBackupSheet = false },
-            sheetState = sheetState,
-            containerColor = PermPalette.glassSheet(isDark),
-            dragHandle = {
-                BottomSheetDefaults.DragHandle(color = PermPalette.textSecondary(isDark).copy(alpha = 0.35f))
-            }
-        ) {
-            EnableSheetWindowBlur()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "备份与恢复配置",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = PermPalette.textPrimary(isDark)
-                    )
-                    Text(
-                        text = "包含所有应用权限规则、模板修改与隐私伪装名单。",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                        color = PermPalette.textSecondary(isDark)
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    PrimaryPillButton(
-                        text = "导出到剪贴板",
-                        onClick = {
-                            val json = onExportJson()
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("PermGuard Config", json))
-                            backupNotice = "已复制全部配置到剪贴板（${json.length} 字）"
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    SecondaryPillButton(
-                        text = "粘贴剪贴板",
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clip.isNotBlank()) {
-                                importText = clip
-                                backupNotice = "已读取剪贴板内容（${clip.length} 字）"
-                            } else {
-                                backupNotice = "剪贴板为空"
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                if (backupNotice != null) {
-                    Text(
-                        text = backupNotice!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = accent,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
-
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    label = { Text("粘贴备份 JSON") },
-                    minLines = 4,
-                    maxLines = 7,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Button(
-                    onClick = {
-                        if (importText.isNotBlank()) {
-                            onImportJson(importText)
-                            showBackupSheet = false
-                        }
-                    },
-                    enabled = importText.isNotBlank(),
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PermPalette.primaryCtaBg(isDark),
-                        contentColor = PermPalette.primaryCtaText(isDark)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                ) {
-                    Text("确认导入并生效", fontWeight = FontWeight.SemiBold)
                 }
             }
         }

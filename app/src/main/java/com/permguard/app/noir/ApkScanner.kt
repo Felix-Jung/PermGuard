@@ -7,10 +7,16 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.permguard.app.root.ActiveBackend
+import com.permguard.app.root.PrivilegedShell
 import com.permguard.app.root.RootShell
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 class AppListPermissionMissingException : IllegalStateException("未获取“读取应用列表”权限")
@@ -23,14 +29,18 @@ data class ScanProgress(
 
 /**
  * On-device NOIR static scanner:
- * 1. Enumerates installed packages via PackageManager.
+ * 1. Enumerates installed packages via PackageManager (with Root/Shizuku fallback on restricted ROMs).
  * 2. Keeps candidates holding INTERNET + at least one NOIR SENSITIVE permission.
- * 3. Streams classes*.dex directly from base/split APKs to extract URLs & Tracker SDKs.
+ * 3. Streams classes*.dex (prioritized), resources.arsc, primary-ABI .so, and assets/res/raw in
+ *    bounded 256KB sliding windows (zero whole-file OOM) while filtering noise before capping URLs.
  * 4. Runs NOIR's Domains / Rules / Classifier / Advisor pipeline locally.
  */
 object ApkScanner {
 
+    const val RULES_VERSION = 2
     private const val URL_LIMIT = 400
+    private const val STREAM_CHUNK_BYTES = 256 * 1024
+    private const val STREAM_OVERLAP_BYTES = 512
     const val PERMISSION_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS"
     private val SCHEMES = listOf("https://", "http://", "wss://", "ws://", "coaps://", "coap://")
 
@@ -55,7 +65,7 @@ object ApkScanner {
 
     suspend fun tryGrantAppListViaRoot(pkg: String): Boolean {
         val safePkg = pkg.replace(Regex("[^a-zA-Z0-9._-]"), "")
-        val res = RootShell.exec(
+        val res = PrivilegedShell.exec(
             """
             pm grant $safePkg $PERMISSION_GET_INSTALLED_APPS 2>/dev/null || true
             cmd appops set --user 0 $safePkg 10022 allow 2>/dev/null || true
@@ -75,11 +85,11 @@ object ApkScanner {
         val pm = context.packageManager
         var packages = getInstalledPackages(pm)
 
-        if (packages.size <= 5 && RootShell.isRootAvailable()) {
+        if (packages.size <= 5 && PrivilegedShell.resolveActiveBackend() != ActiveBackend.NONE) {
             tryGrantAppListViaRoot(context.packageName)
             packages = getInstalledPackages(pm)
             if (packages.size <= 5) {
-                packages = enumeratePackagesViaRoot(pm)
+                packages = enumeratePackagesViaPrivilegedShell(pm)
             }
         }
 
@@ -146,14 +156,17 @@ object ApkScanner {
         }
 
         candidates.forEachIndexed { idx, pkgInfo ->
+            currentCoroutineContext().ensureActive()
             val pkg = pkgInfo.packageName
             val appInfo = pkgInfo.applicationInfo
             val appName = appInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
             onProgress(ScanProgress(idx + 1, candidates.size, appName))
 
-            // Incremental scan: reuse previous result when the package is unchanged
+            // Incremental scan: reuse previous result only when package AND scanner ruleset are unchanged
             val prev = previousByPkg[pkg]
-            if (prev != null && prev.lastUpdateTime > 0L &&
+            if (prev != null &&
+                prev.rulesVersion == RULES_VERSION &&
+                prev.lastUpdateTime > 0L &&
                 prev.lastUpdateTime == pkgInfo.lastUpdateTime &&
                 prev.versionCode == versionCodeOf(pkgInfo)
             ) {
@@ -165,96 +178,10 @@ object ApkScanner {
                 return@forEachIndexed
             }
 
-            val allPerms = pkgInfo.requestedPermissions.orEmpty().map { it.substringAfterLast('.') }
-            val sensitivePerms = allPerms.filter { it in Rules.SENSITIVE }.distinct()
-            val grantedPerms = extractGrantedSensitive(pkgInfo)
-
-            val isSystem = appInfo != null &&
-                ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
-                    (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
-            val debuggable = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-
-            val apkPaths = collectApkPaths(appInfo)
-            val dexScan = scanApksForEndpointsAndSdks(apkPaths)
-            val sanitizedUrls = Urls.sanitize(dexScan.urls)
-
-            val uploadHosts = sanitizedUrls.filter { url ->
-                Rules.isUpload(url) || Exposure.hostOf(url)?.let { host ->
-                    !Domains.isIgnored(host) && !Domains.isTestHost(host) &&
-                        Domains.classify(host) == DomainClass.TRACKER
-                } == true
-            }.mapNotNull { Exposure.hostOf(it) }.distinct().sorted()
-
-            val trackerHosts = ArrayList<String>()
-            val reviewHosts = ArrayList<String>()
-            val functionalHosts = ArrayList<String>()
-
-            // Classify ALL sanitized hosts discovered in APK, matching NOIR's domain bucketing
-            val allHosts = sanitizedUrls.mapNotNull { Exposure.hostOf(it) }.distinct().sorted()
-            for (host in allHosts) {
-                if (Domains.isIgnored(host) || Domains.isTestHost(host)) continue
-                when (Domains.classify(host)) {
-                    DomainClass.TRACKER -> {
-                        trackerHosts.add(host)
-                        uniqueTrackers.add(host)
-                    }
-                    DomainClass.REVIEW -> if (host in uploadHosts) reviewHosts.add(host)
-                    DomainClass.FUNCTIONAL -> if (host in uploadHosts) functionalHosts.add(host)
-                }
-            }
-
-            val commandEndpoints = sanitizedUrls.filter { Rules.isCommand(it) }
-            val trackerSdks = (Trackers.fromEndpoints(sanitizedUrls) + dexScan.sdks).toSortedSet().toList()
-            val dataTypes = Exposure.dataTypes(sensitivePerms)
-            val vendor = Classifier.vendor(pkg)
-            val category = Classifier.category(pkg, sanitizedUrls, isSystem)
-            val breakdown = Rules.breakdown(sensitivePerms, sanitizedUrls, isSystem, debuggable)
-            val score = breakdown.values.sum()
-            val recommendations = Advisor.advise(
-                pkg = pkg,
-                isSystem = isSystem,
-                category = category,
-                permissions = sensitivePerms,
-                dataTypes = dataTypes,
-                trackerHosts = trackerHosts,
-                commandEndpoints = commandEndpoints,
-                allEndpoints = sanitizedUrls
-            )
-
-            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pkgInfo.longVersionCode
-            } else {
-                @Suppress("DEPRECATION")
-                pkgInfo.versionCode.toLong()
-            }
-
-            val entry = AppAuditResult(
-                pkg = pkg,
-                appName = appName,
-                uid = appInfo?.uid ?: -1,
-                isSystem = isSystem,
-                debuggable = debuggable,
-                versionName = pkgInfo.versionName ?: "",
-                versionCode = versionCode,
-                sharedUid = pkgInfo.sharedUserId,
-                permissions = sensitivePerms,
-                grantedPermissions = grantedPerms,
-                dataTypes = dataTypes,
-                trackerHosts = trackerHosts.distinct().sorted(),
-                reviewHosts = reviewHosts.distinct().sorted(),
-                functionalHosts = functionalHosts.distinct().sorted(),
-                commandEndpoints = commandEndpoints.take(20),
-                trackerSdks = trackerSdks,
-                category = category,
-                vendor = vendor,
-                score = score,
-                scoreReasons = breakdown,
-                recommendations = recommendations,
-                endpointsTruncated = dexScan.truncated,
-            lastUpdateTime = pkgInfo.lastUpdateTime
-            )
+            val entry = auditPackage(pm, pkgInfo, appName)
             results += entry
-            if (score >= RiskThresholds.HIGH_RISK_SCORE) highRiskRunning++
+            uniqueTrackers.addAll(entry.trackerHosts)
+            if (entry.score >= RiskThresholds.HIGH_RISK_SCORE) highRiskRunning++
 
             emitPartial(idx)
         }
@@ -290,8 +217,17 @@ object ApkScanner {
             }
         }.getOrNull() ?: return@withContext null
 
+        val appName = pkgInfo.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+        auditPackage(pm, pkgInfo, appName)
+    }
+
+    private suspend fun auditPackage(
+        @Suppress("UNUSED_PARAMETER") pm: PackageManager,
+        pkgInfo: PackageInfo,
+        appName: String
+    ): AppAuditResult {
+        val pkg = pkgInfo.packageName
         val appInfo = pkgInfo.applicationInfo
-        val appName = appInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
         val allPerms = pkgInfo.requestedPermissions.orEmpty().map { it.substringAfterLast('.') }
         val sensitivePerms = allPerms.filter { it in Rules.SENSITIVE }.distinct()
         val grantedPerms = extractGrantedSensitive(pkgInfo)
@@ -309,11 +245,12 @@ object ApkScanner {
                 !Domains.isIgnored(host) && !Domains.isTestHost(host) &&
                     Domains.classify(host) == DomainClass.TRACKER
             } == true
-        }.mapNotNull { Exposure.hostOf(it) }.distinct().sorted()
+        }.mapNotNull { Exposure.hostOf(it) }.toHashSet()
 
         val trackerHosts = ArrayList<String>()
         val reviewHosts = ArrayList<String>()
         val functionalHosts = ArrayList<String>()
+
         val allHosts = sanitizedUrls.mapNotNull { Exposure.hostOf(it) }.distinct().sorted()
         for (host in allHosts) {
             if (Domains.isIgnored(host) || Domains.isTestHost(host)) continue
@@ -341,21 +278,15 @@ object ApkScanner {
             commandEndpoints = commandEndpoints,
             allEndpoints = sanitizedUrls
         )
-        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pkgInfo.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            pkgInfo.versionCode.toLong()
-        }
 
-        AppAuditResult(
+        return AppAuditResult(
             pkg = pkg,
             appName = appName,
             uid = appInfo?.uid ?: -1,
             isSystem = isSystem,
             debuggable = debuggable,
             versionName = pkgInfo.versionName ?: "",
-            versionCode = versionCode,
+            versionCode = versionCodeOf(pkgInfo),
             sharedUid = pkgInfo.sharedUserId,
             permissions = sensitivePerms,
             grantedPermissions = grantedPerms,
@@ -371,7 +302,8 @@ object ApkScanner {
             scoreReasons = breakdown,
             recommendations = recommendations,
             endpointsTruncated = dexScan.truncated,
-            lastUpdateTime = pkgInfo.lastUpdateTime
+            lastUpdateTime = pkgInfo.lastUpdateTime,
+            rulesVersion = RULES_VERSION
         )
     }
 
@@ -397,7 +329,7 @@ object ApkScanner {
         }
     }
 
-    private suspend fun enumeratePackagesViaRoot(pm: PackageManager): List<PackageInfo> {
+    private suspend fun enumeratePackagesViaPrivilegedShell(pm: PackageManager): List<PackageInfo> {
         val res = RootShell.exec("pm list packages -f", timeoutSec = 15)
         if (!res.isSuccess || res.stdout.isBlank()) return emptyList()
         val out = ArrayList<PackageInfo>()
@@ -465,43 +397,60 @@ object ApkScanner {
         val truncated: Boolean
     )
 
-    private fun scanApksForEndpointsAndSdks(apkPaths: List<String>): DexScanResult {
+    private fun entryPriority(name: String, primaryAbiPrefix: String?): Int = when {
+        name.endsWith(".dex") -> 0
+        name == "resources.arsc" -> 1
+        name.startsWith("lib/") && name.endsWith(".so") -> {
+            if (primaryAbiPrefix == null || name.startsWith(primaryAbiPrefix)) 2 else -1
+        }
+        name.startsWith("res/raw/") || name.startsWith("assets/") -> 3
+        else -> -1
+    }
+
+    private suspend fun scanApksForEndpointsAndSdks(apkPaths: List<String>): DexScanResult {
         val urls = LinkedHashSet<String>()
         val sdks = LinkedHashSet<String>()
         val sdkBytes = Trackers.DEX_SIGNATURES.map { it.first.toByteArray(Charsets.US_ASCII) to it.second }
+        val primaryAbi = runCatching { Build.SUPPORTED_ABIS.firstOrNull() }.getOrNull()
+        val primaryAbiPrefix = primaryAbi?.let { "lib/$it/" }
+        val windowBuf = ByteArray(STREAM_CHUNK_BYTES + STREAM_OVERLAP_BYTES)
         var truncated = false
 
         for (path in apkPaths) {
+            currentCoroutineContext().ensureActive()
             try {
                 ZipFile(File(path)).use { zip ->
+                    // Prioritize classes*.dex before resources, primary-ABI .so, and assets/res/raw
+                    val prioritized = ArrayList<Pair<Int, ZipEntry>>()
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
-                        val name = entry.name
-                        val isDex = name.endsWith(".dex")
-                        val isArsc = name == "resources.arsc"
-                        val isNativeSo = name.startsWith("lib/") && name.endsWith(".so")
-                        val isRawOrAsset = name.startsWith("res/raw/") || name.startsWith("assets/")
-                        if (!isDex && !isArsc && !isNativeSo && !isRawOrAsset) {
-                            continue
-                        }
-                        val maxEntrySize = if (isNativeSo) 16L * 1024L * 1024L else 40L * 1024L * 1024L
+                        if (entry.isDirectory) continue
+                        val prio = entryPriority(entry.name, primaryAbiPrefix)
+                        if (prio < 0) continue
+                        val maxEntrySize = if (prio == 2) 16L * 1024L * 1024L else 40L * 1024L * 1024L
                         if (entry.size > maxEntrySize) continue
-                        zip.getInputStream(entry).use { stream ->
-                            val bytes = stream.readBytes()
-                            if (isDex) {
-                                for ((sig, sdkName) in sdkBytes) {
-                                    if (containsBytes(bytes, sig)) {
-                                        sdks.add(sdkName)
-                                    }
-                                }
-                            }
-                            if (urls.size < URL_LIMIT) {
-                                extractAsciiUrls(bytes, urls, URL_LIMIT)
-                                if (urls.size >= URL_LIMIT) truncated = true
-                            }
-                        }
+                        prioritized.add(prio to entry)
+                    }
+                    prioritized.sortWith(compareBy<Pair<Int, ZipEntry>> { it.first }.thenBy { it.second.name })
+
+                    for ((prio, entry) in prioritized) {
+                        currentCoroutineContext().ensureActive()
+                        val isDex = prio == 0
+                        if (!isDex && urls.size >= URL_LIMIT) break
                         if (urls.size >= URL_LIMIT && sdks.size >= Trackers.DEX_SIGNATURES.size) break
+
+                        zip.getInputStream(entry).use { stream ->
+                            scanStreamWindowed(
+                                stream = stream,
+                                buffer = windowBuf,
+                                isDex = isDex,
+                                sdkBytes = sdkBytes,
+                                urls = urls,
+                                sdks = sdks
+                            )
+                            if (urls.size >= URL_LIMIT) truncated = true
+                        }
                     }
                 }
             } catch (_: Throwable) {
@@ -511,10 +460,46 @@ object ApkScanner {
         return DexScanResult(urls.toList(), sdks, truncated)
     }
 
-    private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
-        if (needle.isEmpty() || haystack.size < needle.size) return false
+    private fun scanStreamWindowed(
+        stream: InputStream,
+        buffer: ByteArray,
+        isDex: Boolean,
+        sdkBytes: List<Pair<ByteArray, String>>,
+        urls: MutableSet<String>,
+        sdks: MutableSet<String>
+    ) {
+        var carry = 0
+        while (true) {
+            val needUrls = urls.size < URL_LIMIT
+            val needSdks = isDex && sdks.size < sdkBytes.size
+            if (!needUrls && !needSdks) break
+
+            val read = stream.read(buffer, carry, STREAM_CHUNK_BYTES)
+            if (read <= 0) break
+            val totalLen = carry + read
+
+            if (needSdks) {
+                for ((sig, sdkName) in sdkBytes) {
+                    if (sdkName !in sdks && containsBytes(buffer, totalLen, sig)) {
+                        sdks.add(sdkName)
+                    }
+                }
+            }
+            if (needUrls) {
+                extractCleanAsciiUrls(buffer, totalLen, urls, URL_LIMIT)
+            }
+
+            carry = minOf(STREAM_OVERLAP_BYTES, totalLen)
+            if (carry > 0) {
+                System.arraycopy(buffer, totalLen - carry, buffer, 0, carry)
+            }
+        }
+    }
+
+    private fun containsBytes(haystack: ByteArray, length: Int, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || length < needle.size) return false
         val first = needle[0]
-        val limit = haystack.size - needle.size
+        val limit = length - needle.size
         var i = 0
         while (i <= limit) {
             if (haystack[i] == first) {
@@ -532,18 +517,17 @@ object ApkScanner {
         return false
     }
 
-    private fun extractAsciiUrls(bytes: ByteArray, out: MutableSet<String>, limit: Int) {
-        val n = bytes.size
+    private fun extractCleanAsciiUrls(bytes: ByteArray, length: Int, out: MutableSet<String>, limit: Int) {
         var i = 0
-        while (i < n - 8 && out.size < limit) {
+        while (i < length - 8 && out.size < limit) {
             val b = bytes[i].toInt() and 0xFF
             // Quick pre-check: URLs only start with 'h', 'w', or 'c'
             if (b == 'h'.code || b == 'w'.code || b == 'c'.code) {
                 var matchedScheme = false
                 for (scheme in SCHEMES) {
-                    if (matchesAscii(bytes, i, scheme)) {
+                    if (matchesAscii(bytes, length, i, scheme)) {
                         var end = i + scheme.length
-                        while (end < n && end - i < 512) {
+                        while (end < length && end - i < 512) {
                             val c = bytes[end].toInt() and 0xFF
                             if (c <= 0x20 || c >= 0x7F || c == '"'.code || c == '\''.code ||
                                 c == '<'.code || c == '>'.code || c == '\\'.code || c == '`'.code
@@ -554,7 +538,9 @@ object ApkScanner {
                         }
                         if (end > i + scheme.length + 3) {
                             val candidate = String(bytes, i, end - i, Charsets.US_ASCII)
-                            out.add(candidate)
+                            if (!Urls.isNoise(candidate)) {
+                                out.add(candidate)
+                            }
                         }
                         i = end
                         matchedScheme = true
@@ -567,8 +553,8 @@ object ApkScanner {
         }
     }
 
-    private fun matchesAscii(bytes: ByteArray, offset: Int, pattern: String): Boolean {
-        if (offset + pattern.length > bytes.size) return false
+    private fun matchesAscii(bytes: ByteArray, length: Int, offset: Int, pattern: String): Boolean {
+        if (offset + pattern.length > length) return false
         for (j in pattern.indices) {
             if ((bytes[offset + j].toInt() and 0xFF) != pattern[j].code) return false
         }

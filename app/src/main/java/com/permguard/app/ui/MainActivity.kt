@@ -324,7 +324,11 @@ private fun PermGuardApp(
         listOf(
             NavDockItem(label = "概览", icon = PermIcons.ShieldCheck),
             NavDockItem(label = "应用", icon = PermIcons.AppGrid),
-            NavDockItem(label = "扫描", icon = PermIcons.Search),
+            NavDockItem(
+                label = "扫描",
+                icon = PermIcons.Search,
+                badgeCount = if ((state.noirSummary?.highRiskCount ?: 0) > 0) 1 else 0
+            ),
             NavDockItem(label = "模板", icon = PermIcons.Layers),
             NavDockItem(
                 label = "记录",
@@ -398,11 +402,17 @@ private fun PermGuardApp(
                     onRemoveTrackerAllowedDomain = { domain -> vm.removeTrackerAllowedDomain(detailPkg, domain) },
                     xposedScope = state.xposedScope,
                     onAddToXposedScope = { vm.addAppsToXposedScope(listOf(detailPkg)) },
+                    onApplyRecommendation = { rec ->
+                        vm.applyNoirRecommendation(detailPkg, rec, state.selectedAppAudit)
+                    },
                     onViewAppLogs = {
                         logFilterPkg = detailPkg
                         vm.closeAppDetail()
-                        scope.launch { pagerState.scrollToPage(4) }
-                        vm.refreshLogs()
+                        if (pagerState.settledPage == 4) {
+                            vm.refreshLogs()
+                        } else {
+                            scope.launch { pagerState.scrollToPage(4) }
+                        }
                     }
                 )
             } else {
@@ -431,7 +441,6 @@ private fun PermGuardApp(
                                     state = state,
                                     onRefresh = { vm.refreshAll() },
                                     onSyncNow = { vm.syncPolicyNow() },
-                                    onQuickHarden = { vm.quickApplyBalancedToAllThirdParty() },
                                     onApplyTemplateToPackages = { tpl, pkgs -> vm.applyTemplateToApps(tpl, pkgs) },
                                     onToggleAutoNewApp = { enabled, tplId -> vm.setAutoApplyNewApps(enabled, tplId) },
                                     onToggleStrictBg = { vm.setStrictBackgroundMode(it) },
@@ -439,21 +448,12 @@ private fun PermGuardApp(
                                     onUpdateFakeLocation = { enabled, lat, lng ->
                                         vm.setFakeLocationConfig(enabled, lat, lng)
                                     },
-                                    onToggleLogAll = { vm.setLogAllAccess(it) },
-                                    onSetThemeMode = { vm.setThemeMode(it) },
                                     onSetPrivilegeMode = { vm.setPrivilegeMode(it) },
                                     onRequestRoot = { vm.requestRootAndRefresh() },
                                     onRequestShizukuAuth = { vm.requestShizukuAuth() },
                                     onOpenOnboarding = { vm.openOnboarding() },
-                                    onUndoChange = { vm.undoChange(it) },
-                                    onClearUndoHistory = { vm.clearUndoHistory() },
-                                    onExportJson = { vm.exportConfigJson() },
-                                    onImportJson = { vm.importConfigJson(it) },
                                     onGoApps = { scope.launch { pagerState.animateScrollToPage(1) } },
-                                    onGoLogs = {
-                                        scope.launch { pagerState.animateScrollToPage(4) }
-                                        vm.refreshLogs()
-                                    },
+                                    onGoLogs = { scope.launch { pagerState.animateScrollToPage(4) } },
                                     onOpenApp = { vm.openAppDetail(it) },
                                     onOpenGlobalNoir = { scope.launch { pagerState.animateScrollToPage(2) } }
                                 )
@@ -464,14 +464,15 @@ private fun PermGuardApp(
                                     onBatchApplyTemplate = { tpl, pkgs -> vm.applyTemplateToApps(tpl, pkgs) },
                                     onSetPermForApp = { pkg, spec, mode -> vm.setPermissionMode(pkg, spec, mode) },
                                     onApplyOpToApps = { spec, mode, pkgs -> vm.applyOpModeToApps(spec, mode, pkgs) },
-                                    onRefresh = { vm.refreshAll() },
                                     onOpenGlobalNoir = { scope.launch { pagerState.animateScrollToPage(2) } }
                                 )
 
                                 2 -> NoirScanScreen(
                                     state = state,
                                     onStartScan = { vm.startGlobalPrivacyScan() },
+                                    onCancelScan = { vm.cancelGlobalPrivacyScan() },
                                     onBatchBlockTrackers = { apps -> vm.applyNoirBatchBlockTrackers(apps) },
+                                    onBatchDisableTrackers = { pkgs -> vm.applyNoirBatchDisableTrackers(pkgs) },
                                     onAddAppsToScope = { pkgs -> vm.addAppsToXposedScope(pkgs) },
                                     onFullRescan = { vm.startGlobalPrivacyScan(fullRescan = true) },
                                     onOpenApp = { vm.openAppDetail(it) }
@@ -560,11 +561,7 @@ private fun PermGuardApp(
                         pagerState = pagerState,
                         items = navItems,
                         backdrop = combinedBackdrop,
-                        onSelectTab = { idx ->
-                            if (idx == 4) {
-                                vm.refreshLogs()
-                            }
-                        },
+                        onSelectTab = {},
                         modifier = Modifier.align(Alignment.BottomCenter)
                     )
                 }

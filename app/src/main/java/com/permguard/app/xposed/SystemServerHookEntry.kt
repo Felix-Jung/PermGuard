@@ -53,6 +53,7 @@ class SystemServerHookEntry : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName == "com.android.providers.settings") {
             SystemEventLogger.init()
+            SystemPolicyEngine.forceReload()
             installAndroidIdHooksFromClassLoader(lpparam.classLoader)
             return
         }
@@ -1072,14 +1073,23 @@ class SystemServerHookEntry : IXposedHookLoadPackage {
             }
 
             // SettingsProvider runs inside system_server under its own LoadedApk ClassLoader.
-            // Catch its class the moment system_server instantiates SettingsProvider.
-            XposedBridge.hookAllConstructors(ContentProvider::class.java, object : XC_MethodHook() {
+            // Catch its class the moment system_server instantiates SettingsProvider, then unhook.
+            var ctorUnhooks: Set<XC_MethodHook.Unhook>? = null
+            ctorUnhooks = XposedBridge.hookAllConstructors(ContentProvider::class.java, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (androidIdHooked.get()) return
+                    if (androidIdHooked.get()) {
+                        ctorUnhooks?.forEach { runCatching { it.unhook() } }
+                        ctorUnhooks = null
+                        return
+                    }
                     try {
                         val instance = param.thisObject ?: return
                         if (instance.javaClass.name == "com.android.providers.settings.SettingsProvider") {
                             hookSettingsProviderClass(instance.javaClass)
+                            if (androidIdHooked.get()) {
+                                ctorUnhooks?.forEach { runCatching { it.unhook() } }
+                                ctorUnhooks = null
+                            }
                         }
                     } catch (_: Throwable) {
                     }
@@ -1109,6 +1119,29 @@ class SystemServerHookEntry : IXposedHookLoadPackage {
         if (!androidIdHooked.compareAndSet(false, true)) return
         runCatching {
             val hooked = XposedBridge.hookAllMethods(settingsProviderCls, "call", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    try {
+                        val args = param.args ?: return
+                        val method = when {
+                            args.size >= 4 && args[1] is String -> args[1] as String
+                            args.isNotEmpty() && args[0] is String -> args[0] as String
+                            else -> return
+                        }
+                        if (method != AppHookConf.METHOD) return
+                        val uid = Binder.getCallingUid()
+                        if (uid < 10000) {
+                            param.result = null
+                            return
+                        }
+                        val explicitPkg = runCatching {
+                            XposedHelpers.callMethod(param.thisObject, "getCallingPackage") as? String
+                        }.getOrNull()
+                        val pkg = resolveCallingPackage(uid, explicitPkg)
+                        param.result = SystemPolicyEngine.hookConfFor(pkg, uid)?.toBundle()
+                    } catch (_: Throwable) {
+                    }
+                }
+
                 override fun afterHookedMethod(param: MethodHookParam) {
                     try {
                         val args = param.args ?: return
@@ -1163,35 +1196,6 @@ class SystemServerHookEntry : IXposedHookLoadPackage {
                 "ok: SettingsProvider(${hooked.size})"
             } else {
                 "partial: SettingsProvider(0)"
-            }
-
-            // Per-app hook config channel: callers receive ONLY their own rules (motion / tracker),
-            // resolved from the Binder calling UID. Nothing is written into world-readable Settings.
-            runCatching {
-                XposedBridge.hookAllMethods(settingsProviderCls, "call", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        try {
-                            val args = param.args ?: return
-                            val method = when {
-                                args.size >= 4 && args[1] is String -> args[1] as String
-                                args.isNotEmpty() && args[0] is String -> args[0] as String
-                                else -> return
-                            }
-                            if (method != AppHookConf.METHOD) return
-                            val uid = Binder.getCallingUid()
-                            if (uid < 10000) {
-                                param.result = null
-                                return
-                            }
-                            val explicitPkg = runCatching {
-                                XposedHelpers.callMethod(param.thisObject, "getCallingPackage") as? String
-                            }.getOrNull()
-                            val pkg = resolveCallingPackage(uid, explicitPkg)
-                            param.result = SystemPolicyEngine.hookConfFor(pkg, uid)?.toBundle()
-                        } catch (_: Throwable) {
-                        }
-                    }
-                })
             }
             SystemEventLogger.setHookStatus("android_id", status)
         }.onFailure {

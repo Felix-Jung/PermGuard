@@ -19,7 +19,7 @@ object FirewallController {
     private const val MIN_APP_UID = 10000
 
     private val WIFI_IFACES = listOf("wlan+", "swlan+")
-    private val MOBILE_IFACES = listOf("rmnet+", "r_rmnet+", "ccmni+", "pdp+", "ww+", "v4-rmnet+")
+    private val MOBILE_IFACES = listOf("rmnet+", "r_rmnet+", "ccmni+", "pdp+", "ww+", "v4-rmnet+", "v4-ccmni+")
 
     private fun isGuardable(pkg: String, uid: Int): Boolean {
         return uid >= MIN_APP_UID && pkg.isNotBlank() && pkg != SELF_PKG

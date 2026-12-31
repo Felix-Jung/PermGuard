@@ -11,10 +11,18 @@ import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.root.XposedScopeController
 import com.permguard.app.root.XposedScopeStatus
 import com.permguard.app.data.HookEventArchive
+import com.permguard.app.noir.ActionType
+import com.permguard.app.noir.Advisor
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.Category
+import com.permguard.app.noir.Classifier
+import com.permguard.app.noir.DataType
+import com.permguard.app.noir.Exposure
 import com.permguard.app.noir.NoirScanStore
+import com.permguard.app.noir.Recommendation
 import com.permguard.app.noir.ScanSummary
+import com.permguard.app.noir.Trackers
+import com.permguard.app.ui.buildNoirReportText
 import com.permguard.app.xposed.NetworkRuleMatcher
 import com.permguard.app.data.AttentionKind
 import com.permguard.app.data.PlaceNameResolver
@@ -1161,7 +1169,11 @@ class PermGuardUnitTest {
 
     @Test
     fun noirScanStore_upsertReplacesEntryAndRecomputesTotals() {
-        assertNull(NoirScanStore.upsert(null, audit("com.a", 5, emptyList())))
+        val created = NoirScanStore.upsert(null, audit("com.a", 18, listOf("alog.umeng.com")))!!
+        assertEquals(1, created.candidatePackages)
+        assertEquals(1, created.highRiskCount)
+        assertEquals(listOf("com.a"), created.apps.map { it.pkg })
+        assertEquals(listOf("alog.umeng.com"), created.uniqueTrackerDomains)
 
         val base = ScanSummary(
             scannedAtMillis = 1L, totalPackagesOnDevice = 10, candidatePackages = 2, highRiskCount = 1,
@@ -1230,5 +1242,182 @@ class PermGuardUnitTest {
         assertEquals(listOf("a.track.com"), finalized.lastDiff?.removedTrackerDomains)
         assertEquals(1, finalized.history.size)
         assertEquals(1, finalized.history.first().newDomainsCount)
+    }
+
+    @Test
+    fun networkRuleMatcher_enforcesPathSegmentBoundary() {
+        val blocked = setOf("api.example.com/ad", "cdn.example.com/track/")
+        val allowed = setOf("api.example.com/ad/safe")
+
+        assertEquals("api.example.com/ad", NetworkRuleMatcher.findBlockingRule("api.example.com", "/ad", blocked, allowed))
+        assertEquals("api.example.com/ad", NetworkRuleMatcher.findBlockingRule("api.example.com", "/ad/banner", blocked, allowed))
+        assertNull(NetworkRuleMatcher.findBlockingRule("api.example.com", "/address", blocked, allowed))
+        assertNull(NetworkRuleMatcher.findBlockingRule("api.example.com", "/admin/config", blocked, allowed))
+        assertNull(NetworkRuleMatcher.findBlockingRule("api.example.com", "/ad/safe/ping", blocked, allowed))
+        assertEquals("api.example.com/ad", NetworkRuleMatcher.findBlockingRule("api.example.com", "/ad/safeguard", blocked, allowed))
+        assertEquals("cdn.example.com/track/", NetworkRuleMatcher.findBlockingRule("cdn.example.com", "/track/v1", blocked, allowed))
+        assertNull(NetworkRuleMatcher.findBlockingRule("cdn.example.com", "/tracker", blocked, allowed))
+    }
+
+    @Test
+    fun domainsAndUrls_trackerSubdomainPriorityAndJsHostPreserved() {
+        assertEquals(DomainClass.TRACKER, Domains.classify("crashlytics.firebase.com"))
+        assertEquals(DomainClass.TRACKER, Domains.classify("analytics.firebase.com"))
+        assertEquals(DomainClass.TRACKER, Domains.classify("log.umengcloud.com"))
+        assertEquals(DomainClass.TRACKER, Domains.classify("ad.getui.com"))
+        assertEquals(DomainClass.FUNCTIONAL, Domains.classify("fcm.googleapis.com"))
+        assertEquals(DomainClass.FUNCTIONAL, Domains.classify("msg.umengcloud.com"))
+        assertEquals(DomainClass.FUNCTIONAL, Domains.classify("google.com"))
+
+        val cleaned = Urls.sanitize(
+            listOf(
+                "https://js.umeng.com/v1/report",
+                "https://schemas.android.com/apk/res/android",
+                "https://example.com/assets/logo.png"
+            )
+        )
+        assertTrue("js.umeng.com should be preserved", "https://js.umeng.com/v1/report" in cleaned)
+        assertFalse("schemas.android.com should be filtered", cleaned.any { "schemas.android.com" in it })
+    }
+
+    @Test
+    fun noirAdvisorExposureClassifierTrackersAndReportFormatter() {
+        val types = Exposure.dataTypes(
+            listOf(
+                "GET_INSTALLED_APPS",
+                "BLUETOOTH_SCAN",
+                "ACTIVITY_RECOGNITION",
+                "READ_MEDIA_VISUAL_USER_SELECTED",
+                "FOREGROUND_SERVICE_MEDIA_PROJECTION"
+            )
+        )
+        assertTrue(DataType.APPS in types)
+        assertTrue(DataType.LOCATION in types)
+        assertTrue(DataType.FILES in types)
+        assertTrue(DataType.SCREEN in types)
+
+        val userRecs = Advisor.advise(
+            pkg = "com.example.shop",
+            isSystem = false,
+            category = Category.SHOPPING,
+            permissions = listOf("FOREGROUND_SERVICE_MEDIA_PROJECTION", "GET_INSTALLED_APPS"),
+            dataTypes = listOf(DataType.SCREEN, DataType.APPS, DataType.IDENTITY),
+            trackerHosts = listOf("alog.umeng.com", "ad.getui.com", "log.umengcloud.com"),
+            commandEndpoints = emptyList(),
+            allEndpoints = listOf("https://alog.umeng.com/v1")
+        )
+        val userActions = userRecs.map { it.action }.toSet()
+        assertTrue(ActionType.APPOP_PROJECT_MEDIA in userActions)
+        assertTrue(ActionType.BLOCK_CLIPBOARD in userActions)
+        assertTrue(ActionType.BLOCK_TRACKER_DOMAINS in userActions)
+        assertTrue(ActionType.HIDE_APP_LIST in userActions)
+        assertTrue(ActionType.SPOOF_IDENTITY in userActions)
+
+        val gmsRecs = Advisor.advise(
+            pkg = "com.google.android.gms",
+            isSystem = true,
+            category = Category.SYSTEM,
+            permissions = listOf("FOREGROUND_SERVICE_MEDIA_PROJECTION", "PACKAGE_USAGE_STATS"),
+            dataTypes = listOf(DataType.APPS, DataType.IDENTITY),
+            trackerHosts = listOf("crashlytics.firebase.com"),
+            commandEndpoints = emptyList(),
+            allEndpoints = listOf("https://crashlytics.firebase.com/v1")
+        )
+        assertTrue("GMS must be protected from auto-block advice", gmsRecs.isEmpty())
+
+        assertEquals("Tencent", Classifier.vendor("com.tencent.mm"))
+        assertEquals(Category.SOCIAL, Classifier.category("com.tencent.mm", emptyList()))
+        assertEquals(Category.TELEMETRY, Classifier.category("com.miui.analytics", emptyList(), isSystem = true))
+
+        val sdks = Trackers.fromEndpoints(listOf("https://alog.umeng.com/a", "https://crashlytics.firebase.com/b"))
+        assertEquals(setOf("Firebase", "Umeng"), sdks)
+
+        val report = buildNoirReportText(
+            ScanSummary(
+                scannedAtMillis = 1_800_000_000_000L,
+                totalPackagesOnDevice = 50,
+                candidatePackages = 1,
+                highRiskCount = 1,
+                uniqueTrackerDomains = listOf("alog.umeng.com"),
+                apps = listOf(
+                    audit("com.example.shop", 22, listOf("alog.umeng.com")).copy(
+                        appName = "示例商城",
+                        category = Category.SHOPPING,
+                        trackerSdks = listOf("Umeng")
+                    )
+                )
+            )
+        )
+        assertTrue(report.contains("PermGuard 隐私扫描报告（NOIR）"))
+        assertTrue(report.contains("示例商城（com.example.shop）22 分"))
+        assertTrue(report.contains("SDK：Umeng"))
+        assertTrue(report.contains("· alog.umeng.com"))
+    }
+
+    @Test
+    fun updateChecker_numericPreReleaseAndSha256Parsing() {
+        assertTrue(UpdateChecker.isNewerVersion("v1.6.0-beta.10", "1.6.0-beta.2"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.6.0-beta.2", "1.6.0-beta.10"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.6.0", "1.6.0-beta.10"))
+
+        val validHex = "A1B2C3D4E5F60718293A4B5C6D7E8F9011223344556677889900AABBCCDDEEFF"
+        assertEquals(validHex.lowercase(), UpdateChecker.parseSha256Text("$validHex  PermGuard-v1.6.0-release.apk\n"))
+        assertNull(UpdateChecker.parseSha256Text("too-short-hash  file.apk"))
+        assertNull(UpdateChecker.parseSha256Text("zzzz" + "0".repeat(60)))
+
+        val releaseJson = """
+            {
+              "tag_name": "v1.6.0",
+              "name": "PermGuard v1.6.0",
+              "body": "Release notes",
+              "html_url": "https://github.com/Felix-Jung/PermGuard/releases/tag/v1.6.0",
+              "assets": [
+                {
+                  "name": "PermGuard-v1.6.0-release.apk",
+                  "browser_download_url": "https://example.com/PermGuard-v1.6.0-release.apk",
+                  "size": 3670016
+                },
+                {
+                  "name": "PermGuard-v1.6.0-release.apk.sha256",
+                  "browser_download_url": "https://example.com/PermGuard-v1.6.0-release.apk.sha256",
+                  "size": 96
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = UpdateChecker.parseLatestReleaseJson(releaseJson).getOrThrow()
+        assertEquals("https://example.com/PermGuard-v1.6.0-release.apk.sha256", parsed.sha256DownloadUrl)
+    }
+
+    @Test
+    fun noirScanSummary_roundTripsAllEnumValuesInJson() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val allActions = ActionType.entries.map { act ->
+            Recommendation(pkg = "com.enum.test", action = act, risk = "MED", reason = act.label, autoSafe = false)
+        }
+        val apps = Category.entries.mapIndexed { idx, cat ->
+            audit("com.enum.cat$idx", 10, listOf("alog.umeng.com")).copy(
+                category = cat,
+                dataTypes = DataType.entries,
+                recommendations = if (idx == 0) allActions else emptyList()
+            )
+        }
+        val original = ScanSummary(
+            scannedAtMillis = 1_800_000_000_000L,
+            totalPackagesOnDevice = apps.size,
+            candidatePackages = apps.size,
+            highRiskCount = 0,
+            uniqueTrackerDomains = listOf("alog.umeng.com"),
+            apps = apps
+        )
+        val encoded = json.encodeToString(ScanSummary.serializer(), original)
+        val decoded = json.decodeFromString(ScanSummary.serializer(), encoded)
+        assertEquals(Category.entries.toSet(), decoded.apps.map { it.category }.toSet())
+        assertTrue(Category.PAYMENT in decoded.apps.map { it.category })
+        assertEquals(DataType.entries, decoded.apps.first().dataTypes)
+        val decodedActions = decoded.apps.first().recommendations.map { it.action }.toSet()
+        assertEquals(ActionType.entries.toSet(), decodedActions)
+        assertTrue(ActionType.APPOP_PROJECT_MEDIA in decodedActions)
+        assertTrue(ActionType.BLOCK_CLIPBOARD in decodedActions)
     }
 }

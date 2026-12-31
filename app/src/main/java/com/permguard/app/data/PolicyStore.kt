@@ -1,7 +1,6 @@
 package com.permguard.app.data
 
 import android.content.Context
-import android.util.Base64
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermConfig
 import com.permguard.app.model.PermMode
@@ -38,16 +37,26 @@ object PolicyStore {
         prettyPrint = true
     }
 
-    private fun configFile(context: Context): File = File(context.filesDir, "permguard_config.json")
+    private fun configFile(context: Context): File = File(context.applicationContext.filesDir, "permguard_config.json")
+
+    /**
+     * Loads saved config, returning `null` when the file is missing or unreadable (e.g. Direct Boot
+     * or transient IO error) so background receivers never overwrite `policy.json` with empty defaults.
+     */
+    fun loadConfigSafely(context: Context): PermConfig? {
+        return try {
+            val file = configFile(context)
+            if (!file.isFile) return null
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return null
+            json.decodeFromString<PermConfig>(raw)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     fun loadConfig(context: Context): PermConfig {
-        val file = configFile(context)
-        if (!file.exists()) return PermConfig()
-        return try {
-            json.decodeFromString<PermConfig>(file.readText())
-        } catch (_: Throwable) {
-            PermConfig()
-        }
+        return loadConfigSafely(context) ?: PermConfig()
     }
 
     fun saveConfig(context: Context, config: PermConfig): PermConfig {
@@ -88,7 +97,14 @@ object PolicyStore {
                     if (pkg.isBlank() || cleanedSet.isEmpty()) null else pkg.trim() to cleanedSet
                 }.toMap(LinkedHashMap())
         )
-        configFile(context).writeText(json.encodeToString(cleaned))
+        val encoded = json.encodeToString(cleaned)
+        val target = configFile(context)
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(encoded, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(encoded, Charsets.UTF_8)
+            tmp.delete()
+        }
         return cleaned
     }
 
@@ -205,22 +221,24 @@ object PolicyStore {
      * so no rule data is ever exposed through world-readable Settings tables.
      */
     suspend fun syncToSystemServer(config: PermConfig): Boolean {
-        val payload = buildSystemPolicyJson(config)
-        val b64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val payloadBytes = buildSystemPolicyJson(config).toByteArray(Charsets.UTF_8)
         val tmpPath = "${SystemPaths.POLICY_FILE}.tmp"
         val cmd = """
+            CTX=$(stat -c %C /data/system 2>/dev/null || true)
             mkdir -p ${SystemPaths.BASE_DIR} && \
             chown 1000:1000 ${SystemPaths.BASE_DIR} 2>/dev/null || true; \
             chmod 755 ${SystemPaths.BASE_DIR} && \
-            printf '%s' '$b64' | base64 -d > $tmpPath && \
+            ( [ -n "${'$'}CTX" ] && chcon "${'$'}CTX" ${SystemPaths.BASE_DIR} 2>/dev/null || restorecon ${SystemPaths.BASE_DIR} 2>/dev/null || true ); \
+            cat > $tmpPath && \
             chown 1000:1000 $tmpPath 2>/dev/null || true; \
             chmod 644 $tmpPath && \
+            ( [ -n "${'$'}CTX" ] && chcon "${'$'}CTX" $tmpPath 2>/dev/null || restorecon $tmpPath 2>/dev/null || true ); \
             mv -f $tmpPath ${SystemPaths.POLICY_FILE}
         """.trimIndent()
-        val ok = RootShell.exec(cmd, timeoutSec = 10).isSuccess
+        val ok = RootShell.execRootOnlyWithStdin(cmd, payloadBytes, timeoutSec = 10).isSuccess
         if (ok && !legacyGlobalKeysCleaned) {
             legacyGlobalKeysCleaned = true
-            RootShell.exec(
+            RootShell.execRootOnly(
                 "settings delete global $LEGACY_MOTION_KEY >/dev/null 2>&1; " +
                     "settings delete global $LEGACY_TRACKER_KEY >/dev/null 2>&1; " +
                     "settings delete global $LEGACY_TRACKER_VER_KEY >/dev/null 2>&1; true",

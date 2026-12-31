@@ -1,5 +1,7 @@
 package com.permguard.app.noir
 
+import com.permguard.app.model.PermCatalog
+
 object Advisor {
 
     private val CORE = setOf(
@@ -15,6 +17,9 @@ object Advisor {
         "com.android.incallui"
     )
 
+    private fun isCoreProtected(pkg: String): Boolean =
+        pkg in CORE || PermCatalog.isFrameworkExcludedFromBulk(pkg)
+
     fun advise(
         pkg: String,
         isSystem: Boolean,
@@ -27,9 +32,20 @@ object Advisor {
     ): List<Recommendation> {
         if (pkg == "android") return emptyList()
 
+        val protected = isCoreProtected(pkg)
         val out = ArrayList<Recommendation>()
 
-        if ("PACKAGE_USAGE_STATS" in permissions && category == Category.TELEMETRY && isSystem) {
+        if ("FOREGROUND_SERVICE_MEDIA_PROJECTION" in permissions && !protected) {
+            out += Recommendation(
+                pkg = pkg,
+                action = ActionType.APPOP_PROJECT_MEDIA,
+                risk = "HIGH",
+                reason = "声明常驻录屏/投屏服务权限，建议在 PermGuard 中撤销录屏授权",
+                autoSafe = false
+            )
+        }
+
+        if ("PACKAGE_USAGE_STATS" in permissions && category == Category.TELEMETRY && isSystem && !protected) {
             out += Recommendation(
                 pkg = pkg,
                 action = ActionType.APPOP_USAGE_STATS,
@@ -39,7 +55,7 @@ object Advisor {
             )
         }
 
-        if (trackerHosts.isNotEmpty() && pkg !in CORE) {
+        if (trackerHosts.isNotEmpty() && !protected) {
             out += Recommendation(
                 pkg = pkg,
                 action = ActionType.BLOCK_TRACKER_DOMAINS,
@@ -61,7 +77,7 @@ object Advisor {
             )
         }
 
-        if ((category == Category.TELEMETRY || category == Category.ADS) && pkg !in CORE) {
+        if ((category == Category.TELEMETRY || category == Category.ADS) && !protected) {
             out += Recommendation(
                 pkg = pkg,
                 action = ActionType.REVIEW,
@@ -75,7 +91,7 @@ object Advisor {
             )
         }
 
-        if (!isSystem && DataType.APPS in dataTypes) {
+        if (!isSystem && !protected && DataType.APPS in dataTypes) {
             out += Recommendation(
                 pkg = pkg,
                 action = ActionType.HIDE_APP_LIST,
@@ -85,17 +101,29 @@ object Advisor {
             )
         }
 
-        if (!isSystem && DataType.IDENTITY in dataTypes) {
+        if (!isSystem && !protected && DataType.IDENTITY in dataTypes) {
             out += Recommendation(
                 pkg = pkg,
                 action = ActionType.SPOOF_IDENTITY,
                 risk = "MED",
-                reason = "持有读取设备标识权限，建议返回虚假 Android ID / IMEI",
+                reason = "持有读取设备标识权限，建议返回虚假 Android ID",
                 autoSafe = false
             )
         }
 
-        if (commandEndpoints.isNotEmpty() && category == Category.TELEMETRY) {
+        if (!isSystem && !protected &&
+            (category == Category.SHOPPING || category == Category.SOCIAL || category == Category.ADS || trackerHosts.size >= 3)
+        ) {
+            out += Recommendation(
+                pkg = pkg,
+                action = ActionType.BLOCK_CLIPBOARD,
+                risk = "MED",
+                reason = "存在高频营销或追踪特征，建议将读取剪贴板设为「仅前台」或「返回空」",
+                autoSafe = false
+            )
+        }
+
+        if (commandEndpoints.isNotEmpty() && category == Category.TELEMETRY && !protected) {
             out += Recommendation(
                 pkg = pkg,
                 action = ActionType.BLOCK_DNS,

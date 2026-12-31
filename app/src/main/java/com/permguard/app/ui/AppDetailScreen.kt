@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
@@ -72,6 +73,7 @@ import com.permguard.app.model.AppMetaInfo
 import com.permguard.app.model.AppPermState
 import com.permguard.app.model.InstalledAppInfo
 import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.Recommendation
 import com.permguard.app.noir.RiskThresholds
 import com.permguard.app.root.ScopeCheckState
 import com.permguard.app.model.PermCatalog
@@ -127,6 +129,7 @@ fun AppDetailScreen(
     onRemoveTrackerAllowedDomain: (String) -> Unit = {},
     xposedScope: com.permguard.app.root.XposedScopeStatus = com.permguard.app.root.XposedScopeStatus(),
     onAddToXposedScope: () -> Unit = {},
+    onApplyRecommendation: (Recommendation) -> Unit = {},
     onViewAppLogs: () -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -135,12 +138,12 @@ fun AppDetailScreen(
 
     var onlyDeclared by remember(pkg) { mutableStateOf(false) }
     var initializedDeclaredDefault by remember(pkg) { mutableStateOf(false) }
-    var activePermState by remember { mutableStateOf<AppPermState?>(null) }
-    var showMoreSheet by remember { mutableStateOf(false) }
-    var showTemplateSheet by remember { mutableStateOf(false) }
-    var showBulkSheet by remember { mutableStateOf(false) }
-    var pendingBulkMode by remember { mutableStateOf<PermMode?>(null) }
-    var showResetConfirm by remember { mutableStateOf(false) }
+    var activePermState by remember(pkg) { mutableStateOf<AppPermState?>(null) }
+    var showMoreSheet by remember(pkg) { mutableStateOf(false) }
+    var showTemplateSheet by remember(pkg) { mutableStateOf(false) }
+    var showBulkSheet by remember(pkg) { mutableStateOf(false) }
+    var pendingBulkMode by remember(pkg) { mutableStateOf<PermMode?>(null) }
+    var showResetConfirm by remember(pkg) { mutableStateOf(false) }
     var showDeviceIdSheet by remember(pkg) { mutableStateOf(false) }
     var showAppMetaExpanded by remember(pkg) { mutableStateOf(false) }
     var showPrivacyAuditSheet by remember(pkg) { mutableStateOf(false) }
@@ -692,21 +695,25 @@ fun AppDetailScreen(
                                             color = PermPalette.textPrimary(isDark)
                                         )
                                         if (isTrackerBlockEnabled) {
+                                            val canHook = capabilities.canUseSystemHooks
                                             SoftPill(
-                                                text = when (xposedScopeState) {
-                                                    ScopeCheckState.IN_SCOPE -> "已生效 ${trackerBlockedSet.size}"
-                                                    ScopeCheckState.MISSING -> "未勾作用域"
-                                                    ScopeCheckState.UNKNOWN -> "已启用 ${trackerBlockedSet.size}"
+                                                text = when {
+                                                    !canHook -> "需框架模块"
+                                                    xposedScopeState == ScopeCheckState.IN_SCOPE -> "作用域就绪 ${trackerBlockedSet.size}"
+                                                    xposedScopeState == ScopeCheckState.MISSING -> "未勾作用域"
+                                                    else -> "已启用 ${trackerBlockedSet.size}"
                                                 },
-                                                bg = when (xposedScopeState) {
-                                                    ScopeCheckState.IN_SCOPE -> PermPalette.successContainer(isDark)
-                                                    ScopeCheckState.MISSING -> PermPalette.warningContainer(isDark)
-                                                    ScopeCheckState.UNKNOWN -> PermPalette.accentSoft(isDark)
+                                                bg = when {
+                                                    !canHook -> PermPalette.warningContainer(isDark)
+                                                    xposedScopeState == ScopeCheckState.IN_SCOPE -> PermPalette.successContainer(isDark)
+                                                    xposedScopeState == ScopeCheckState.MISSING -> PermPalette.warningContainer(isDark)
+                                                    else -> PermPalette.accentSoft(isDark)
                                                 },
-                                                textColor = when (xposedScopeState) {
-                                                    ScopeCheckState.IN_SCOPE -> PermPalette.successText(isDark)
-                                                    ScopeCheckState.MISSING -> PermPalette.warningText(isDark)
-                                                    ScopeCheckState.UNKNOWN -> accent
+                                                textColor = when {
+                                                    !canHook -> PermPalette.warningText(isDark)
+                                                    xposedScopeState == ScopeCheckState.IN_SCOPE -> PermPalette.successText(isDark)
+                                                    xposedScopeState == ScopeCheckState.MISSING -> PermPalette.warningText(isDark)
+                                                    else -> accent
                                                 }
                                             )
                                         } else if (appAudit != null) {
@@ -1172,7 +1179,10 @@ fun AppDetailScreen(
                                     )
                                 }
                             } else {
-                                items(filteredTimeline.take(80), key = { "${it.ts}_${it.op}_${it.action}_${it.detail.hashCode()}" }) { ev ->
+                                itemsIndexed(
+                                    filteredTimeline.take(80),
+                                    key = { idx, ev -> "${idx}_${ev.ts}_${ev.op}_${ev.action}" }
+                                ) { _, ev ->
                                     val opLabel = PermCatalog.labelForOp(ev.op)
                                     val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ev.ts))
                                     val actionBg = ModeColors.pillBgForAction(ev.action, isDark)
@@ -1597,6 +1607,7 @@ fun AppDetailScreen(
             audit = appAudit,
             isScanning = isScanningAudit,
             isEnabled = isTrackerBlockEnabled,
+            canUseSystemHooks = capabilities.canUseSystemHooks,
             scopeState = xposedScopeState,
             scopeCliAvailable = xposedScope.cliAvailable,
             blockedDomains = trackerBlockedSet,
@@ -1604,6 +1615,7 @@ fun AppDetailScreen(
             onRescan = onScanPrivacy,
             onToggleEnabled = onToggleTrackerBlock,
             onAddToScope = onAddToXposedScope,
+            onApplyRecommendation = onApplyRecommendation,
             onBlockDomains = onBlockTrackerDomains,
             onRemoveBlocked = onRemoveTrackerBlockedDomain,
             onAddAllowed = onAddTrackerAllowedDomain,
@@ -1615,7 +1627,7 @@ fun AppDetailScreen(
     // Per-App Custom Fake Android ID Sheet
     if (showDeviceIdSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        var customInput by remember(activeFakeAndroidId) { mutableStateOf(activeFakeAndroidId) }
+        var customInput by remember(pkg, showDeviceIdSheet) { mutableStateOf(activeFakeAndroidId) }
         val inputValid = SystemPolicyEngine.isValidAndroidId(customInput)
         val inputHasError = customInput.isNotEmpty() && !inputValid
 
@@ -1788,7 +1800,7 @@ fun AppDetailScreen(
             shape = RoundedCornerShape(20.dp),
             title = { Text("恢复全部默认？", fontWeight = FontWeight.Bold) },
             text = {
-                Text("将清除对「$appLabel」设置的全部规则、虚拟定位与设备 ID 伪装。")
+                Text("将清除对「$appLabel」设置的全部权限规则、禁网规则、追踪域名黑洞、虚拟定位与设备 ID 伪装。")
             },
             confirmButton = {
                 TextButton(

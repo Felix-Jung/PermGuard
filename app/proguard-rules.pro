@@ -30,6 +30,18 @@
 -keepclasseswithmembers class com.permguard.app.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.permguard.app.noir.**$$serializer { *; }
+-keepclassmembers class com.permguard.app.noir.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.permguard.app.noir.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclassmembers enum com.permguard.app.noir.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static final <fields>;
+}
 
 # Shizuku
 -keep class rikka.shizuku.** { *; }

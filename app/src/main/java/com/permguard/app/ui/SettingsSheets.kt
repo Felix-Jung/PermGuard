@@ -74,14 +74,20 @@ import com.permguard.app.data.UndoEntry
 import com.permguard.app.data.UpdateChecker
 import com.permguard.app.model.InstalledAppInfo
 import com.permguard.app.model.PermCatalog
+import com.permguard.app.model.PermConfig
 import com.permguard.app.model.PermMode
 import com.permguard.app.root.ActiveBackend
 import com.permguard.app.root.CapabilitySnapshot
 import com.permguard.app.root.PrivilegeMode
 import com.permguard.app.xposed.SystemPolicyEngine
+import kotlinx.serialization.json.Json
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private val BACKUP_JSON_VALIDATOR = Json {
+    ignoreUnknownKeys = true
+}
 
 // Settings sub-components and bottom sheets (split from SettingsScreen.kt).
 
@@ -277,6 +283,7 @@ internal fun SettingsPrivilegeSheet(
                     "防摇一摇通用静音" to capabilities.canMuteMotionSensors,
                     "返回空 / 应用列表隐藏" to capabilities.canUseSystemHooks,
                     "虚拟定位与假设备 ID" to capabilities.canUseFakeLocation,
+                    "NOIR 追踪黑洞（需勾选目标应用）" to capabilities.canUseSystemHooks,
                     "Wi-Fi / 流量防火墙" to capabilities.canUseFirewall
                 )
 
@@ -787,6 +794,7 @@ internal fun SettingsFakeLocationSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
@@ -913,6 +921,7 @@ internal fun SettingsMotionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
@@ -1067,7 +1076,7 @@ internal fun SettingsUndoHistorySheet(
                     EmptyStatePanel(
                         icon = PermIcons.Reset,
                         title = "暂无变更记录",
-                        subtitle = "每次修改权限、套用模板、调整伪装或防火墙后，这里都会保留可撤销快照。"
+                        subtitle = "每次修改权限、套用模板、调整追踪黑洞、伪装或防火墙后，这里都会保留可撤销快照。"
                     )
                 }
             } else {
@@ -1133,6 +1142,7 @@ internal fun SettingsBackupSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var importText by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
+    var importError by remember { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1170,7 +1180,7 @@ internal fun SettingsBackupSheet(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "将所有应用规则、自定义模板、虚拟定位、伪装 ID 与网络规则导出为 JSON 并复制到剪贴板。",
+                    text = "将所有应用规则、NOIR 追踪黑洞与白名单、自定义模板、虚拟定位、伪装 ID 与网络规则导出为 JSON 并复制到剪贴板。",
                     style = MaterialTheme.typography.bodySmall,
                     color = PermPalette.textSecondary(isDark)
                 )
@@ -1204,13 +1214,25 @@ internal fun SettingsBackupSheet(
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = importText,
-                    onValueChange = { importText = it },
+                    onValueChange = {
+                        importText = it
+                        if (importError != null) importError = null
+                    },
                     placeholder = { Text("在此粘贴备份的 JSON 内容") },
+                    isError = importError != null,
                     minLines = 3,
                     maxLines = 6,
                     textStyle = MonoStyle.copy(fontSize = 12.sp),
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (importError != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = importError!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ModeColors.pillTextFor(PermMode.DENY, isDark)
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1223,6 +1245,9 @@ internal fun SettingsBackupSheet(
                             val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                             if (clipText.isNotBlank()) {
                                 importText = clipText
+                                importError = null
+                            } else {
+                                importError = "剪贴板为空，请先复制备份的 JSON 内容"
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -1230,9 +1255,18 @@ internal fun SettingsBackupSheet(
                     PrimaryPillButton(
                         text = "导入配置",
                         icon = PermIcons.Import,
+                        enabled = importText.isNotBlank(),
                         onClick = {
-                            if (importText.isNotBlank()) {
-                                onImportJson(importText)
+                            val trimmed = importText.trim()
+                            if (trimmed.isEmpty()) return@PrimaryPillButton
+                            val valid = runCatching {
+                                BACKUP_JSON_VALIDATOR.decodeFromString<PermConfig>(trimmed)
+                            }.isSuccess
+                            if (valid) {
+                                importError = null
+                                onImportJson(trimmed)
+                            } else {
+                                importError = "导入失败：备份 JSON 格式无效，请检查内容是否完整"
                             }
                         },
                         modifier = Modifier.weight(1f)

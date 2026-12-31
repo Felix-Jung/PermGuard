@@ -6,7 +6,6 @@
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -19,13 +18,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.PermGuard">
 
-        <!-- LSPosed / Vector module metadata: ONLY check 系统框架 (android) -->
+        <!-- LSPosed / Vector module metadata: android scope for core hooks; optional app scope for tracker blackhole & motion filter -->
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="PermGuard 轻权限 · 仅勾选系统框架即可接管 AppOps 权限、静默返回空数据、记录与新装应用自动规则" />
+            android:value="PermGuard 轻权限 · 勾选系统框架(android)接管权限、返回空、虚拟定位与假设备 ID；按需勾选目标应用启用追踪域名黑洞与精细防摇一摇" />
         <meta-data
             android:name="xposedminversion"
             android:value="93" />
@@ -57,7 +56,6 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 
