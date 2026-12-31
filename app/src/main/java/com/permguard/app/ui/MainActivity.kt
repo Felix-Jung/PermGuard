@@ -495,7 +495,9 @@ private fun PermGuardApp(
                                     onClearLogs = { vm.clearLogs() },
                                     onOpenApp = { vm.openAppDetail(it) },
                                     onQuickSetPerm = { pkg, op, mode -> vm.setPermissionModeByOp(pkg, op, mode) },
-                                    onSetStatsRange = { vm.setGlobalStatsRange(it) }
+                                    onSetStatsRange = { vm.setGlobalStatsRange(it) },
+                                    onAllowTrackerDomain = { pkg, domain -> vm.addTrackerAllowedDomain(pkg, domain) },
+                                    onRemoveTrackerRule = { pkg, rule -> vm.removeTrackerBlockedDomain(pkg, rule) }
                                 )
 
                                 5 -> SettingsScreen(

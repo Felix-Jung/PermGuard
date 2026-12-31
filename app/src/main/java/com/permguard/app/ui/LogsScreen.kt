@@ -1,5 +1,9 @@
 package com.permguard.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -70,6 +74,8 @@ import com.permguard.app.data.AppRankItem
 import com.permguard.app.data.AttentionFinding
 import com.permguard.app.data.GlobalAnalyticsSnapshot
 import com.permguard.app.data.StatsRange
+import com.permguard.app.data.TrackerAnalytics
+import com.permguard.app.data.TrackerLogSummary
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermEvent
 import com.permguard.app.model.PermMode
@@ -99,10 +105,16 @@ fun LogsScreen(
     onClearLogs: () -> Unit,
     onOpenApp: (String) -> Unit,
     onQuickSetPerm: (pkg: String, op: String, mode: PermMode) -> Unit,
-    onSetStatsRange: (StatsRange) -> Unit = {}
+    onSetStatsRange: (StatsRange) -> Unit = {},
+    onAllowTrackerDomain: (pkg: String, domain: String) -> Unit = { _, _ -> },
+    onRemoveTrackerRule: (pkg: String, rule: String) -> Unit = { _, _ -> }
 ) {
     val isDark = LocalIsDarkTheme.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val trackerSummary = remember(state.events, state.globalStatsRange) {
+        TrackerAnalytics.summarize(state.events, state.globalStatsRange)
+    }
 
     // 0 = 活动概览 (Jiumi-grade global analytics), 1 = 调用明细 (event feed)
     var activeTab by remember {
@@ -272,6 +284,7 @@ fun LogsScreen(
         if (activeTab == 0) {
             GlobalAnalyticsOverviewTab(
                 analytics = state.globalAnalytics,
+                trackerSummary = trackerSummary,
                 selectedRange = state.globalStatsRange,
                 appLabels = state.appLabels,
                 hookActive = state.hookStatus.active,
@@ -282,6 +295,11 @@ fun LogsScreen(
                 onJumpToOpTimeline = { op ->
                     query = PermCatalog.labelForOp(op)
                     filterChip = 0
+                    activeTab = 1
+                },
+                onJumpToTrackerHost = { host ->
+                    query = host
+                    filterChip = 8
                     activeTab = 1
                 }
             )
@@ -466,10 +484,62 @@ fun LogsScreen(
                         )
                     }
 
+                    val isTrackerEvent = normOp == "TRACKER_BLOCK"
+                    val parsedTracker = if (isTrackerEvent) TrackerAnalytics.parseDetail(ev.detail) else null
+                    val targetHost = parsedTracker?.host?.let { TrackerAnalytics.hostOnly(it) }.orEmpty()
+                    val matchedRule = parsedTracker?.rule?.takeIf { it.isNotBlank() }
+                    val alreadyAllowed = targetHost.isNotEmpty() &&
+                        targetHost in state.config.trackerAllowedDomains[ev.pkg].orEmpty()
+                    val ruleStillBlocked = matchedRule != null &&
+                        matchedRule in state.config.trackerBlockedDomains[ev.pkg].orEmpty()
+
                     GroupedSection {
+                        if (isTrackerEvent && targetHost.isNotEmpty()) {
+                            SettingsRow(
+                                title = if (alreadyAllowed) "该域名已在白名单中" else "放行此域名（加入白名单）",
+                                subtitle = if (alreadyAllowed) {
+                                    "$targetHost 已放行，重启目标应用后生效"
+                                } else {
+                                    "误杀救急：精准放行 $targetHost，不影响其他规则"
+                                },
+                                onClick = {
+                                    if (!alreadyAllowed) {
+                                        onAllowTrackerDomain(ev.pkg, targetHost)
+                                    }
+                                    selectedEvent = null
+                                }
+                            )
+                            HairlineDivider(startIndent = 16.dp)
+                            if (ruleStillBlocked && matchedRule != null) {
+                                SettingsRow(
+                                    title = "移除命中黑洞规则",
+                                    subtitle = "从该应用拦截列表移除规则：$matchedRule",
+                                    onClick = {
+                                        onRemoveTrackerRule(ev.pkg, matchedRule)
+                                        selectedEvent = null
+                                    }
+                                )
+                                HairlineDivider(startIndent = 16.dp)
+                            }
+                            SettingsRow(
+                                title = "复制域名",
+                                subtitle = targetHost,
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Tracker Host", targetHost))
+                                    Toast.makeText(context, "已复制 $targetHost", Toast.LENGTH_SHORT).show()
+                                    selectedEvent = null
+                                }
+                            )
+                            HairlineDivider(startIndent = 16.dp)
+                        }
                         SettingsRow(
-                            title = "打开该应用全部权限",
-                            subtitle = "在应用详情页中管理此项隐私伪装开关",
+                            title = if (isTrackerEvent) "打开该应用隐私与黑洞规则" else "打开该应用全部权限",
+                            subtitle = if (isTrackerEvent) {
+                                "在应用详情页查看扫描报告并管理追踪域名规则"
+                            } else {
+                                "在应用详情页中管理此项隐私伪装开关"
+                            },
                             showChevron = true,
                             onClick = {
                                 selectedEvent = null
@@ -478,10 +548,10 @@ fun LogsScreen(
                         )
                         HairlineDivider(startIndent = 16.dp)
                         SettingsRow(
-                            title = "只看此应用记录",
+                            title = if (isTrackerEvent) "只看此应用追踪拦截" else "只看此应用记录",
                             onClick = {
                                 query = ev.pkg
-                                filterChip = 0
+                                filterChip = if (isTrackerEvent) 8 else 0
                                 activeTab = 1
                                 selectedEvent = null
                             }
@@ -619,6 +689,7 @@ private fun LogsTopTabSwitcher(
 @Composable
 private fun GlobalAnalyticsOverviewTab(
     analytics: GlobalAnalyticsSnapshot?,
+    trackerSummary: TrackerLogSummary,
     selectedRange: StatsRange,
     appLabels: Map<String, String>,
     hookActive: Boolean,
@@ -626,7 +697,8 @@ private fun GlobalAnalyticsOverviewTab(
     onSetRange: (StatsRange) -> Unit,
     onRefresh: () -> Unit,
     onOpenApp: (String) -> Unit,
-    onJumpToOpTimeline: (String) -> Unit
+    onJumpToOpTimeline: (String) -> Unit,
+    onJumpToTrackerHost: (String) -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
     val accent = PermPalette.accent(isDark)
@@ -652,7 +724,7 @@ private fun GlobalAnalyticsOverviewTab(
             )
         }
 
-        if (analytics == null || analytics.total == 0) {
+        if ((analytics == null || analytics.total == 0) && trackerSummary.totalBlocked == 0) {
             item(key = "analytics_empty") {
                 BentoCard(contentPadding = PaddingValues(16.dp)) {
                     EmptyStatePanel(
@@ -668,6 +740,96 @@ private fun GlobalAnalyticsOverviewTab(
                     )
                 }
             }
+            return@LazyColumn
+        }
+
+        // 1b. NOIR Tracker Domain Intercept Ranking BentoCard (auto-hidden when 0)
+        if (trackerSummary.totalBlocked > 0) {
+            item(key = "analytics_tracker_ranking") {
+                BentoCard(contentPadding = PaddingValues(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "追踪域名拦截榜（NOIR）",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = "${selectedRange.label}共拦截 ${trackerSummary.totalBlocked} 次 · 涉及 ${trackerSummary.affectedApps} 款应用",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark)
+                            )
+                        }
+                        SoftPill(
+                            text = "全部 ›",
+                            bg = PermPalette.accentSoft(isDark),
+                            textColor = accent,
+                            onClick = { onJumpToTrackerHost("") }
+                        )
+                    }
+
+                    if (trackerSummary.topHosts.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        val maxCount = trackerSummary.topHosts.maxOf { it.count }.coerceAtLeast(1)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            trackerSummary.topHosts.forEach { item ->
+                                val ratio = (item.count.toFloat() / maxCount.toFloat()).coerceIn(0.08f, 1f)
+                                InsetTile(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onJumpToTrackerHost(item.host) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = item.host,
+                                            style = MonoStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                                            color = PermPalette.textPrimary(isDark),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "${item.count} 次 · ${item.appCount} 款",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PermPalette.warningText(isDark),
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(PermPalette.card(isDark))
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(ratio)
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(PermPalette.warning(isDark))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (analytics == null || analytics.total == 0) {
             return@LazyColumn
         }
 

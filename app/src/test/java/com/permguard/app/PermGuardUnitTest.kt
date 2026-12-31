@@ -1,6 +1,7 @@
 package com.permguard.app
 
 import com.permguard.app.data.ActivityStatsStore
+import com.permguard.app.data.TrackerAnalytics
 import com.permguard.app.data.UpdateChecker
 import com.permguard.app.noir.DomainClass
 import com.permguard.app.noir.Domains
@@ -1189,5 +1190,45 @@ class PermGuardUnitTest {
 
         val afterClear = HookEventArchive.mergeEvents(listOf(e1, e2), emptyList(), now, cutoffTs = now - 700)
         assertEquals(listOf(e2), afterClear)
+    }
+
+    @Test
+    fun trackerAnalytics_andScanHistoryDiff_workAccurately() {
+        val parsed = TrackerAnalytics.parseDetail("alog.umeng.com/v1 (umeng.com)")
+        assertEquals("alog.umeng.com/v1", parsed.host)
+        assertEquals("umeng.com", parsed.rule)
+        assertEquals("alog.umeng.com", TrackerAnalytics.hostOnly(parsed.host))
+
+        val now = 1_800_000_000_000L
+        val events = listOf(
+            PermEvent(ts = now - 1000L, pkg = "com.a", op = "TRACKER_BLOCK", action = "DENY", detail = "alog.umeng.com (umeng.com)", count = 3),
+            PermEvent(ts = now - 2000L, pkg = "com.b", op = "TRACKER_BLOCK", action = "DENY", detail = "alog.umeng.com (umeng.com)", count = 2),
+            PermEvent(ts = now - 3000L, pkg = "com.b", op = "TRACKER_BLOCK", action = "DENY", detail = "api.ad.xiaomi.com (ad.xiaomi.com)", count = 1),
+            PermEvent(ts = now - 3000L, pkg = "com.a", op = "READ_CLIPBOARD", action = "IGNORE", detail = "clip", count = 4),
+            PermEvent(ts = now - 40L * 24 * 3600 * 1000L, pkg = "com.c", op = "TRACKER_BLOCK", action = "DENY", detail = "old.tracker.com", count = 10)
+        )
+        val summary = TrackerAnalytics.summarize(events, StatsRange.TODAY_24H, nowMs = now)
+        assertEquals(6, summary.totalBlocked)
+        assertEquals(2, summary.affectedApps)
+        assertEquals("alog.umeng.com", summary.topHosts.first().host)
+        assertEquals(5, summary.topHosts.first().count)
+        assertEquals(2, summary.topHosts.first().appCount)
+
+        val prev = ScanSummary(
+            scannedAtMillis = 1000L, totalPackagesOnDevice = 10, candidatePackages = 1, highRiskCount = 0,
+            uniqueTrackerDomains = listOf("a.track.com"),
+            apps = listOf(audit("com.a", 5, listOf("a.track.com")))
+        )
+        val curr = ScanSummary(
+            scannedAtMillis = 2000L, totalPackagesOnDevice = 12, candidatePackages = 2, highRiskCount = 1,
+            uniqueTrackerDomains = listOf("b.track.com"),
+            apps = listOf(audit("com.a", 5, emptyList()), audit("com.b", 20, listOf("b.track.com")))
+        )
+        val finalized = NoirScanStore.finalizeWithHistory(prev, curr)
+        assertEquals(listOf("com.b"), finalized.lastDiff?.newHighRiskApps)
+        assertEquals(listOf("b.track.com"), finalized.lastDiff?.newTrackerDomains)
+        assertEquals(listOf("a.track.com"), finalized.lastDiff?.removedTrackerDomains)
+        assertEquals(1, finalized.history.size)
+        assertEquals(1, finalized.history.first().newDomainsCount)
     }
 }

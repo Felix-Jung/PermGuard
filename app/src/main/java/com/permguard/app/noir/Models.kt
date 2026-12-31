@@ -115,6 +115,31 @@ data class AppAuditResult(
 }
 
 @Serializable
+data class ScanDiffSummary(
+    val prevScannedAtMillis: Long,
+    val newHighRiskApps: List<String> = emptyList(),
+    val newTrackerDomains: List<String> = emptyList(),
+    val removedTrackerDomains: List<String> = emptyList(),
+    val newTrackerSdks: List<String> = emptyList()
+) {
+    val hasAnyChange: Boolean
+        get() = newHighRiskApps.isNotEmpty() ||
+            newTrackerDomains.isNotEmpty() ||
+            removedTrackerDomains.isNotEmpty() ||
+            newTrackerSdks.isNotEmpty()
+}
+
+@Serializable
+data class ScanHistoryEntry(
+    val scannedAtMillis: Long,
+    val candidatePackages: Int,
+    val highRiskCount: Int,
+    val trackerDomainCount: Int,
+    val trackerSdkCount: Int,
+    val newDomainsCount: Int = 0
+)
+
+@Serializable
 data class ScanSummary(
     val scannedAtMillis: Long,
     val totalPackagesOnDevice: Int,
@@ -122,5 +147,7 @@ data class ScanSummary(
     val highRiskCount: Int,
     val uniqueTrackerDomains: List<String>,
     val apps: List<AppAuditResult>,
-    val reusedCount: Int = 0
+    val reusedCount: Int = 0,
+    val lastDiff: ScanDiffSummary? = null,
+    val history: List<ScanHistoryEntry> = emptyList()
 )

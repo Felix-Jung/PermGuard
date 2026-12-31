@@ -11,6 +11,7 @@ import java.io.File
 object NoirScanStore {
 
     private const val FILE_NAME = "noir_scan_v1.json"
+    private const val MAX_HISTORY = 10
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -52,6 +53,52 @@ object NoirScanStore {
             highRiskCount = sorted.count { it.score >= RiskThresholds.HIGH_RISK_SCORE },
             uniqueTrackerDomains = sorted.flatMap { it.trackerHosts }.toSortedSet().toList(),
             apps = sorted
+        )
+    }
+
+    /**
+     * Computes deltas against the previous global scan and appends a compact history entry
+     * (retaining the latest 10 scans).
+     */
+    fun finalizeWithHistory(previous: ScanSummary?, current: ScanSummary): ScanSummary {
+        val diff = if (previous != null) {
+            val prevHigh = previous.apps.filter { it.score >= RiskThresholds.HIGH_RISK_SCORE }.mapTo(HashSet()) { it.pkg }
+            val currHigh = current.apps.filter { it.score >= RiskThresholds.HIGH_RISK_SCORE }
+            val newHighNames = currHigh.filterNot { it.pkg in prevHigh }.map { it.appName }.sorted()
+
+            val prevDomains = previous.uniqueTrackerDomains.toSet()
+            val currDomains = current.uniqueTrackerDomains.toSet()
+            val newDomains = (currDomains - prevDomains).sorted()
+            val removedDomains = (prevDomains - currDomains).sorted()
+
+            val prevSdks = previous.apps.flatMapTo(HashSet()) { it.trackerSdks }
+            val currSdks = current.apps.flatMapTo(HashSet()) { it.trackerSdks }
+            val newSdks = (currSdks - prevSdks).sorted()
+
+            ScanDiffSummary(
+                prevScannedAtMillis = previous.scannedAtMillis,
+                newHighRiskApps = newHighNames,
+                newTrackerDomains = newDomains,
+                removedTrackerDomains = removedDomains,
+                newTrackerSdks = newSdks
+            )
+        } else {
+            null
+        }
+
+        val uniqueSdkCount = current.apps.flatMapTo(HashSet()) { it.trackerSdks }.size
+        val entry = ScanHistoryEntry(
+            scannedAtMillis = current.scannedAtMillis,
+            candidatePackages = current.candidatePackages,
+            highRiskCount = current.highRiskCount,
+            trackerDomainCount = current.uniqueTrackerDomains.size,
+            trackerSdkCount = uniqueSdkCount,
+            newDomainsCount = diff?.newTrackerDomains?.size ?: 0
+        )
+        val mergedHistory = (listOf(entry) + previous?.history.orEmpty()).take(MAX_HISTORY)
+        return current.copy(
+            lastDiff = diff,
+            history = mergedHistory
         )
     }
 }

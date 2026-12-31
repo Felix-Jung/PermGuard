@@ -80,6 +80,7 @@ fun NoirScanScreen(
     // 0: 全部, 1: 高风险, 2: 含追踪域名, 3: 已拦截
     var filterIdx by remember { mutableIntStateOf(0) }
     var showDomainsExpanded by remember { mutableStateOf(false) }
+    var showHistoryExpanded by remember { mutableStateOf(false) }
 
     val allApps = summary?.apps.orEmpty()
     val highRiskApps = remember(allApps) { allApps.filter { it.score >= RiskThresholds.HIGH_RISK_SCORE } }
@@ -427,6 +428,87 @@ fun NoirScanScreen(
             }
         }
 
+        // 2c. Scan Diff Card (deltas vs previous scan)
+        val scanDiff = summary?.lastDiff
+        if (scanDiff != null && scanDiff.hasAnyChange && !scanning) {
+            item(key = "noir_scan_diff") {
+                BentoCard(contentPadding = PaddingValues(16.dp)) {
+                    Text(
+                        text = "相比上次扫描的变化",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PermPalette.textPrimary(isDark)
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "对比 ${formatScanTime(scanDiff.prevScannedAtMillis)} 的扫描快照",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PermPalette.textSecondary(isDark)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (scanDiff.newHighRiskApps.isNotEmpty()) {
+                            SoftPill(
+                                text = "+${scanDiff.newHighRiskApps.size} 款新增高风险",
+                                bg = PermPalette.errorContainer(isDark),
+                                textColor = PermPalette.errorText(isDark)
+                            )
+                        }
+                        if (scanDiff.newTrackerSdks.isNotEmpty()) {
+                            SoftPill(
+                                text = "+${scanDiff.newTrackerSdks.size} 个新增 SDK",
+                                bg = PermPalette.warningContainer(isDark),
+                                textColor = PermPalette.warningText(isDark)
+                            )
+                        }
+                        if (scanDiff.newTrackerDomains.isNotEmpty()) {
+                            SoftPill(
+                                text = "+${scanDiff.newTrackerDomains.size} 个新增域名",
+                                bg = PermPalette.warningContainer(isDark),
+                                textColor = PermPalette.warningText(isDark)
+                            )
+                        }
+                        if (scanDiff.removedTrackerDomains.isNotEmpty()) {
+                            SoftPill(
+                                text = "-${scanDiff.removedTrackerDomains.size} 个减少域名",
+                                bg = PermPalette.successContainer(isDark),
+                                textColor = PermPalette.successText(isDark)
+                            )
+                        }
+                    }
+                    if (scanDiff.newHighRiskApps.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "新增高风险：${scanDiff.newHighRiskApps.take(5).joinToString("、")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PermPalette.errorText(isDark),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (scanDiff.newTrackerDomains.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            scanDiff.newTrackerDomains.take(10).forEach { host ->
+                                SoftPill(
+                                    text = "+ $host",
+                                    bg = PermPalette.cardHigh(isDark),
+                                    textColor = PermPalette.textPrimary(isDark),
+                                    onClick = { query = host }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Top Tracker SDKs Breakdown
         if (topSdks.isNotEmpty()) {
             item(key = "noir_sdks") {
@@ -623,6 +705,81 @@ fun NoirScanScreen(
                                     else -> PermPalette.successText(isDark)
                                 }
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Collapsible Scan History Card (last 10 scans)
+        val historyList = summary?.history.orEmpty()
+        if (historyList.isNotEmpty()) {
+            item(key = "noir_scan_history") {
+                BentoCard(contentPadding = PaddingValues(16.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showHistoryExpanded = !showHistoryExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "扫描历史（最近 ${historyList.size} 次）",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = "追踪历次扫描的高风险应用与追踪域名变化趋势",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        SoftPill(
+                            text = if (showHistoryExpanded) "收起 ▴" else "展开 ▾",
+                            bg = PermPalette.accentSoft(isDark),
+                            textColor = accent
+                        )
+                    }
+                    if (showHistoryExpanded) {
+                        Spacer(Modifier.height(10.dp))
+                        val histFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            historyList.forEach { entry ->
+                                InsetTile(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = histFmt.format(Date(entry.scannedAtMillis)),
+                                            style = MonoStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                            color = PermPalette.textPrimary(isDark)
+                                        )
+                                        if (entry.newDomainsCount > 0) {
+                                            SoftPill(
+                                                text = "+${entry.newDomainsCount} 新域名",
+                                                bg = PermPalette.warningContainer(isDark),
+                                                textColor = PermPalette.warningText(isDark)
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = "候选 ${entry.candidatePackages} 款 · 高风险 ${entry.highRiskCount} 款 · ${entry.trackerSdkCount} 个 SDK · ${entry.trackerDomainCount} 个追踪域名",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PermPalette.textSecondary(isDark)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

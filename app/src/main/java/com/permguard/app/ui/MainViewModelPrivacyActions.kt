@@ -365,21 +365,30 @@ private fun MainViewModel.updateTrackerConfig(
 
 fun MainViewModel.startGlobalPrivacyScan(fullRescan: Boolean = false) {
     if (_uiState.value.noirScanning) return
-    val previous = if (fullRescan) emptyList() else _uiState.value.noirSummary?.apps.orEmpty()
+    val prevSummary = _uiState.value.noirSummary
+    val previous = if (fullRescan) emptyList() else prevSummary?.apps.orEmpty()
     _uiState.update { it.copy(noirScanning = true, noirProgress = null) }
     viewModelScope.launch {
         try {
             val ctx = getApplication<Application>()
-            val finalSummary = ApkScanner.scanDevice(
+            val rawSummary = ApkScanner.scanDevice(
                 context = ctx,
                 previous = previous,
                 onProgress = { prog ->
                     _uiState.update { it.copy(noirProgress = prog) }
                 },
                 onPartialSummary = { partial ->
-                    _uiState.update { it.copy(noirSummary = partial) }
+                    _uiState.update {
+                        it.copy(
+                            noirSummary = partial.copy(
+                                lastDiff = prevSummary?.lastDiff,
+                                history = prevSummary?.history.orEmpty()
+                            )
+                        )
+                    }
                 }
             )
+            val finalSummary = NoirScanStore.finalizeWithHistory(prevSummary, rawSummary)
             withContext(Dispatchers.IO) { NoirScanStore.save(ctx, finalSummary) }
             val reusedHint = if (finalSummary.reusedCount > 0) " · 复用 ${finalSummary.reusedCount} 款未变化应用" else ""
             _uiState.update {
