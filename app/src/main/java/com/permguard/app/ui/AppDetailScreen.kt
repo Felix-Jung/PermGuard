@@ -71,6 +71,8 @@ import com.permguard.app.data.StatsRange
 import com.permguard.app.model.AppMetaInfo
 import com.permguard.app.model.AppPermState
 import com.permguard.app.model.InstalledAppInfo
+import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.RiskThresholds
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.model.PermCategory
 import com.permguard.app.model.PermConfig
@@ -96,6 +98,8 @@ fun AppDetailScreen(
     appLabels: Map<String, String> = emptyMap(),
     capabilities: CapabilitySnapshot,
     config: PermConfig,
+    appAudit: AppAuditResult? = null,
+    isScanningAudit: Boolean = false,
     isLoading: Boolean,
     permStates: List<AppPermState>,
     templates: List<PermTemplate>,
@@ -114,6 +118,12 @@ fun AppDetailScreen(
     onSetAppStatsRange: (StatsRange) -> Unit,
     onGrantFakeIgnore: (PermSpec) -> Unit,
     onRevokeRuntimePerm: (PermSpec) -> Unit,
+    onScanPrivacy: () -> Unit = {},
+    onToggleTrackerBlock: (Boolean) -> Unit = {},
+    onBlockTrackerDomains: (Collection<String>) -> Unit = {},
+    onRemoveTrackerBlockedDomain: (String) -> Unit = {},
+    onAddTrackerAllowedDomain: (String) -> Unit = {},
+    onRemoveTrackerAllowedDomain: (String) -> Unit = {},
     onViewAppLogs: () -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -130,6 +140,10 @@ fun AppDetailScreen(
     var showResetConfirm by remember { mutableStateOf(false) }
     var showDeviceIdSheet by remember(pkg) { mutableStateOf(false) }
     var showAppMetaExpanded by remember(pkg) { mutableStateOf(false) }
+    var showPrivacyAuditSheet by remember(pkg) { mutableStateOf(false) }
+    val trackerBlockedSet = config.trackerBlockedDomains[pkg].orEmpty()
+    val trackerAllowedSet = config.trackerAllowedDomains[pkg].orEmpty()
+    val isTrackerBlockEnabled = pkg in config.trackerBlockEnabledPackages && trackerBlockedSet.isNotEmpty()
     var detailTab by remember(pkg) { mutableIntStateOf(0) } // 0: 权限控制, 1: 行为统计
     var trendBlockedOnly by remember(pkg) { mutableStateOf(false) }
     var statsSubTab by remember(pkg) { mutableIntStateOf(0) } // 0: 分类, 1: 时间线
@@ -630,7 +644,96 @@ fun AppDetailScreen(
                         }
                     }
 
-                    // 2b. Collapsible 应用信息 Inspector BentoCard
+                    // 2b. 隐私扫描 & 追踪域名拦截 (NOIR Engine + Tracker Blackhole)
+                    item(key = "privacy_audit") {
+                        BentoCard(contentPadding = PaddingValues(16.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        showPrivacyAuditSheet = true
+                                        if (appAudit == null && !isScanningAudit) {
+                                            onScanPrivacy()
+                                        }
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                TintedIconBox(
+                                    icon = PermIcons.ShieldAlert,
+                                    tint = if (isTrackerBlockEnabled) {
+                                        PermPalette.successText(isDark)
+                                    } else {
+                                        ModeColors.pillTextFor(PermMode.IGNORE, isDark)
+                                    },
+                                    bg = if (isTrackerBlockEnabled) {
+                                        PermPalette.successContainer(isDark)
+                                    } else {
+                                        ModeColors.pillBgFor(PermMode.IGNORE, isDark)
+                                    },
+                                    size = 38.dp,
+                                    cornerRadius = 11.dp
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "隐私扫描 & 追踪域名",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = PermPalette.textPrimary(isDark)
+                                        )
+                                        if (isTrackerBlockEnabled) {
+                                            SoftPill(
+                                                text = "拦截 ${trackerBlockedSet.size}",
+                                                bg = PermPalette.successContainer(isDark),
+                                                textColor = PermPalette.successText(isDark)
+                                            )
+                                        } else if (appAudit != null) {
+                                            val isHigh = appAudit.score >= RiskThresholds.HIGH_RISK_SCORE
+                                            val isMed = appAudit.score >= RiskThresholds.MEDIUM_RISK_SCORE
+                                            SoftPill(
+                                                text = "${appAudit.score}分 · ${if (isHigh) "高风险" else if (isMed) "中风险" else "低风险"}",
+                                                bg = when {
+                                                    isHigh -> PermPalette.errorContainer(isDark)
+                                                    isMed -> PermPalette.warningContainer(isDark)
+                                                    else -> PermPalette.successContainer(isDark)
+                                                },
+                                                textColor = when {
+                                                    isHigh -> PermPalette.errorText(isDark)
+                                                    isMed -> PermPalette.warningText(isDark)
+                                                    else -> PermPalette.successText(isDark)
+                                                }
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = when {
+                                            isScanningAudit -> "正在静态分析 APK 中的追踪 SDK 与域名…"
+                                            appAudit != null -> "发现 ${appAudit.trackerSdks.size} 个追踪 SDK · ${appAudit.trackerHosts.size} 个追踪域名"
+                                            trackerBlockedSet.isNotEmpty() -> "已配置 ${trackerBlockedSet.size} 条黑洞规则 · 点此管理或扫描"
+                                            else -> "扫描 APK 追踪 SDK/上报域名并配置实时黑洞拦截"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PermPalette.textSecondary(isDark),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                SoftPill(
+                                    text = if (isScanningAudit) "扫描中" else "打开 ›",
+                                    bg = PermPalette.accentSoft(isDark),
+                                    textColor = accent
+                                )
+                            }
+                        }
+                    }
+
+                    // 2c. Collapsible 应用信息 Inspector BentoCard
                     if (appMeta != null) {
                         item(key = "app_meta") {
                             BentoCard(contentPadding = PaddingValues(16.dp)) {
@@ -1471,6 +1574,25 @@ fun AppDetailScreen(
         )
     }
 
+    if (showPrivacyAuditSheet) {
+        PrivacyAuditSheet(
+            pkg = pkg,
+            appLabel = appLabel,
+            audit = appAudit,
+            isScanning = isScanningAudit,
+            isEnabled = isTrackerBlockEnabled,
+            blockedDomains = trackerBlockedSet,
+            allowedDomains = trackerAllowedSet,
+            onRescan = onScanPrivacy,
+            onToggleEnabled = onToggleTrackerBlock,
+            onBlockDomains = onBlockTrackerDomains,
+            onRemoveBlocked = onRemoveTrackerBlockedDomain,
+            onAddAllowed = onAddTrackerAllowedDomain,
+            onRemoveAllowed = onRemoveTrackerAllowedDomain,
+            onDismiss = { showPrivacyAuditSheet = false }
+        )
+    }
+
     // Per-App Custom Fake Android ID Sheet
     if (showDeviceIdSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1865,6 +1987,353 @@ private fun DetailSectionSwitcher(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun PrivacyAuditSheet(
+    pkg: String,
+    appLabel: String,
+    audit: AppAuditResult?,
+    isScanning: Boolean,
+    isEnabled: Boolean,
+    blockedDomains: Set<String>,
+    allowedDomains: Set<String>,
+    onRescan: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onBlockDomains: (Collection<String>) -> Unit,
+    onRemoveBlocked: (String) -> Unit,
+    onAddAllowed: (String) -> Unit,
+    onRemoveAllowed: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isDark = LocalIsDarkTheme.current
+    val accent = PermPalette.accent(isDark)
+    var newBlockDomain by remember(pkg) { mutableStateOf("") }
+    var newAllowDomain by remember(pkg) { mutableStateOf("") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = PermPalette.glassSheet(isDark),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = PermPalette.mutedText(isDark).copy(alpha = 0.45f)) }
+    ) {
+        EnableSheetWindowBlur()
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item(key = "header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "隐私扫描 & 追踪域名",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = PermPalette.textPrimary(isDark)
+                        )
+                        Text(
+                            text = "$appLabel · NOIR 静态引擎 + 进程内黑洞",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PermPalette.textSecondary(isDark),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    SoftPill(
+                        text = if (isScanning) "扫描中…" else "重新扫描",
+                        bg = PermPalette.accentSoft(isDark),
+                        textColor = accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(enabled = !isScanning, onClick = onRescan)
+                    )
+                }
+            }
+
+            item(key = "switch") {
+                InsetTile(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "启用追踪域名实时黑洞",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = "拦截命中的 DNS / HTTP / Socket / OkHttp 请求；需在 LSPosed/Vector 额外勾选此应用作用域。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark)
+                            )
+                        }
+                        IndigoSwitch(
+                            checked = isEnabled,
+                            onCheckedChange = onToggleEnabled
+                        )
+                    }
+                }
+            }
+
+            if (isScanning) {
+                item(key = "scanning") {
+                    InsetTile(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.2.dp,
+                                color = accent
+                            )
+                            Text(
+                                text = "正在解析 DEX 中的域名与追踪 SDK…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                        }
+                    }
+                }
+            } else if (audit != null) {
+                item(key = "audit_summary") {
+                    val isHigh = audit.score >= RiskThresholds.HIGH_RISK_SCORE
+                    val isMed = audit.score >= RiskThresholds.MEDIUM_RISK_SCORE
+                    InsetTile(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = "风险评分：${audit.score} 分（${if (isHigh) "高风险" else if (isMed) "中风险" else "低风险"}）",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = when {
+                                        isHigh -> PermPalette.errorText(isDark)
+                                        isMed -> PermPalette.warningText(isDark)
+                                        else -> PermPalette.successText(isDark)
+                                    }
+                                )
+                                Text(
+                                    text = "分类：${audit.category.label} · 敏感权限 ${audit.permissions.size} 项 · 追踪域名 ${audit.trackerHosts.size} 个",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PermPalette.textSecondary(isDark)
+                                )
+                            }
+                        }
+
+                        if (audit.trackerSdks.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "检测到追踪 / 广告 SDK",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                audit.trackerSdks.take(16).forEach { sdk ->
+                                    SoftPill(
+                                        text = sdk,
+                                        bg = PermPalette.warningContainer(isDark),
+                                        textColor = PermPalette.warningText(isDark)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (audit.trackerHosts.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "追踪域名（安全可拦）",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PermPalette.textPrimary(isDark)
+                                )
+                                SoftPill(
+                                    text = "一键全部拦截 (${audit.trackerHosts.size})",
+                                    bg = accent,
+                                    textColor = Color.White,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { onBlockDomains(audit.trackerHosts) }
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                audit.trackerHosts.take(20).forEach { host ->
+                                    val already = host in blockedDomains
+                                    SoftPill(
+                                        text = if (already) "✓ $host" else "+ $host",
+                                        bg = if (already) PermPalette.successContainer(isDark) else PermPalette.card(isDark),
+                                        textColor = if (already) PermPalette.successText(isDark) else PermPalette.textPrimary(isDark),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable {
+                                                if (already) onRemoveBlocked(host) else onBlockDomains(listOf(host))
+                                            }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (audit.recommendations.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "隐私整改建议",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            audit.recommendations.take(5).forEach { rec ->
+                                Text(
+                                    text = "• ${rec.action.label}：${rec.reason}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PermPalette.textSecondary(isDark),
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "blocked_rules") {
+                InsetTile(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                    Text(
+                        text = "黑洞拦截列表（${blockedDomains.size}）",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = PermPalette.textPrimary(isDark)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newBlockDomain,
+                            onValueChange = { newBlockDomain = it },
+                            placeholder = { Text("如 umeng.com 或 api.xxx/track", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            textStyle = MonoStyle.copy(fontSize = 12.sp)
+                        )
+                        SoftPill(
+                            text = "添加",
+                            bg = accent,
+                            textColor = Color.White,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    if (newBlockDomain.isNotBlank()) {
+                                        onBlockDomains(listOf(newBlockDomain))
+                                        newBlockDomain = ""
+                                    }
+                                }
+                        )
+                    }
+                    if (blockedDomains.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            blockedDomains.sorted().forEach { domain ->
+                                SoftPill(
+                                    text = "$domain ×",
+                                    bg = PermPalette.errorContainer(isDark),
+                                    textColor = PermPalette.errorText(isDark),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { onRemoveBlocked(domain) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "allowed_rules") {
+                InsetTile(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                    Text(
+                        text = "放行白名单（${allowedDomains.size}，优先于拦截）",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = PermPalette.textPrimary(isDark)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newAllowDomain,
+                            onValueChange = { newAllowDomain = it },
+                            placeholder = { Text("如 push.umeng.com", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            textStyle = MonoStyle.copy(fontSize = 12.sp)
+                        )
+                        SoftPill(
+                            text = "放行",
+                            bg = PermPalette.accentSoft(isDark),
+                            textColor = accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    if (newAllowDomain.isNotBlank()) {
+                                        onAddAllowed(newAllowDomain)
+                                        newAllowDomain = ""
+                                    }
+                                }
+                        )
+                    }
+                    if (allowedDomains.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            allowedDomains.sorted().forEach { domain ->
+                                SoftPill(
+                                    text = "$domain ×",
+                                    bg = PermPalette.successContainer(isDark),
+                                    textColor = PermPalette.successText(isDark),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { onRemoveAllowed(domain) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "bottom_spacer") {
+                Spacer(Modifier.height(14.dp))
             }
         }
     }

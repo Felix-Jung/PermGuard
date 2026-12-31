@@ -74,6 +74,9 @@ class SystemServerHookEntry : IXposedHookLoadPackage {
             runCatching {
                 AppMotionSensorHook.install(lpparam)
             }
+            runCatching {
+                AppTrackerBlockerHook.install(lpparam)
+            }
         }
     }
 

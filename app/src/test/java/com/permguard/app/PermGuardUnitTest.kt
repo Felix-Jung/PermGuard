@@ -2,6 +2,11 @@ package com.permguard.app
 
 import com.permguard.app.data.ActivityStatsStore
 import com.permguard.app.data.UpdateChecker
+import com.permguard.app.noir.DomainClass
+import com.permguard.app.noir.Domains
+import com.permguard.app.noir.Rules
+import com.permguard.app.noir.Urls
+import com.permguard.app.xposed.NetworkRuleMatcher
 import com.permguard.app.data.AttentionKind
 import com.permguard.app.data.PlaceNameResolver
 import com.permguard.app.data.PolicyStore
@@ -1032,5 +1037,44 @@ class PermGuardUnitTest {
         assertEquals("https://example.com/PermGuard-v1.2.0.apk", parsed.apkDownloadUrl)
         assertEquals(3670016L, parsed.apkSizeBytes)
         assertEquals("3.50 MB", UpdateChecker.formatFileSize(parsed.apkSizeBytes))
+    }
+
+    @Test
+    fun noirEngine_andTrackerRuleMatcher_workEndToEnd() {
+        assertEquals(DomainClass.TRACKER, Domains.classify("alog.umeng.com"))
+        assertEquals(DomainClass.TRACKER, Domains.classify("api.ad.xiaomi.com"))
+        assertEquals(DomainClass.FUNCTIONAL, Domains.classify("xmpush.xiaomi.com"))
+        assertEquals(DomainClass.REVIEW, Domains.classify("api.example.cn"))
+
+        val cleaned = Urls.sanitize(
+            listOf(
+                "https://schemas.android.com/apk/res/android",
+                "http://localhost:8080/test",
+                "http://192.168.1.1/api",
+                "https://alog.umeng.com/app_logs",
+                "https://alog.umeng.com/app_logs"
+            )
+        )
+        assertEquals(listOf("https://alog.umeng.com/app_logs"), cleaned)
+
+        val breakdown = Rules.breakdown(
+            listOf("ACCESS_FINE_LOCATION", "QUERY_ALL_PACKAGES", "READ_PRIVILEGED_PHONE_STATE"),
+            listOf("https://alog.umeng.com/app_logs", "wss://cmd.example.com/ws"),
+            isSystem = true,
+            debuggable = false
+        )
+        assertEquals(15, breakdown.values.sum())
+
+        val blocked = setOf("umeng.com", "api.example.com/track")
+        val allowed = setOf("push.umeng.com")
+        assertEquals("umeng.com", NetworkRuleMatcher.findBlockingRule("alog.umeng.com", "/v1", blocked, allowed))
+        assertNull(NetworkRuleMatcher.findBlockingRule("push.umeng.com", "/connect", blocked, allowed))
+        assertEquals(
+            "api.example.com/track",
+            NetworkRuleMatcher.findBlockingRule("api.example.com", "/track/v2", blocked, allowed)
+        )
+        assertNull(NetworkRuleMatcher.findBlockingRule("api.example.com", "/login", blocked, allowed))
+        assertTrue(NetworkRuleMatcher.isTrackableHostname("alog.umeng.com"))
+        assertFalse(NetworkRuleMatcher.isTrackableHostname("192.168.1.5"))
     }
 }

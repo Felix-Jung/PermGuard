@@ -367,6 +367,8 @@ private fun PermGuardApp(
                     appLabels = state.appLabels,
                     capabilities = state.capabilities,
                     config = state.config,
+                    appAudit = state.selectedAppAudit,
+                    isScanningAudit = state.isScanningAppAudit,
                     isLoading = state.isDetailLoading,
                     permStates = state.selectedAppOps,
                     templates = state.allTemplates,
@@ -387,6 +389,12 @@ private fun PermGuardApp(
                     onSetAppStatsRange = { range -> vm.setAppStatsRange(range) },
                     onGrantFakeIgnore = { spec -> vm.grantFakeIgnore(detailPkg, spec) },
                     onRevokeRuntimePerm = { spec -> vm.revokeRuntimePermission(detailPkg, spec) },
+                    onScanPrivacy = { vm.scanAppPrivacyAudit(detailPkg) },
+                    onToggleTrackerBlock = { enabled -> vm.toggleAppTrackerBlocking(detailPkg, enabled) },
+                    onBlockTrackerDomains = { domains -> vm.blockTrackerDomains(detailPkg, domains, enableNow = true) },
+                    onRemoveTrackerBlockedDomain = { domain -> vm.removeTrackerBlockedDomain(detailPkg, domain) },
+                    onAddTrackerAllowedDomain = { domain -> vm.addTrackerAllowedDomain(detailPkg, domain) },
+                    onRemoveTrackerAllowedDomain = { domain -> vm.removeTrackerAllowedDomain(detailPkg, domain) },
                     onViewAppLogs = {
                         logFilterPkg = detailPkg
                         vm.closeAppDetail()

@@ -379,6 +379,7 @@ object PermCatalog {
     fun labelForOp(op: String): String {
         val norm = normalizeOpName(op)
         if (norm == "ANDROID_ID") return "设备 Android ID"
+        if (norm == "TRACKER_BLOCK") return "拦截追踪域名"
         return BY_OP[norm]?.label ?: norm
     }
 

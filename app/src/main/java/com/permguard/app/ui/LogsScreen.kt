@@ -1491,6 +1491,7 @@ internal fun humanizeEventDetail(
         }
         "MOTION_SENSORS" -> "调用重力/运动传感器（摇一摇）"
         "ANDROID_ID" -> if (isFake) "读取设备 Android ID（已返回伪装 ID）" else "读取设备 Android ID"
+        "TRACKER_BLOCK" -> if (detail.isNotEmpty()) "拦截追踪请求：$detail" else "拦截追踪/广告域名请求"
         else -> actionFallback()
     }
 }

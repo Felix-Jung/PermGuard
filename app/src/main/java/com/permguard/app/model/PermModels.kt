@@ -113,7 +113,10 @@ data class PermConfig(
     val statsRetentionDays: Int = 30, // 7 | 14 | 30
     val autoCheckUpdate: Boolean = true,
     val lastUpdateCheckMs: Long = 0L,
-    val ignoredUpdateTag: String = ""
+    val ignoredUpdateTag: String = "",
+    val trackerBlockEnabledPackages: Set<String> = emptySet(),
+    val trackerBlockedDomains: Map<String, Set<String>> = emptyMap(),
+    val trackerAllowedDomains: Map<String, Set<String>> = emptyMap()
 ) {
     fun isWifiBlocked(pkg: String): Boolean = pkg in blockedWifiPackages
     fun isMobileBlocked(pkg: String): Boolean = pkg in blockedMobilePackages

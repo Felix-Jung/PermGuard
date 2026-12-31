@@ -17,6 +17,8 @@ import java.io.File
 object PolicyStore {
 
     const val MOTION_GLOBAL_KEY = "permguard_motion_conf"
+    const val TRACKER_GLOBAL_KEY = "permguard_tracker_conf"
+    const val TRACKER_GLOBAL_VER_KEY = "permguard_tracker_ver"
 
     private val ANDROID_ID_HEX_REGEX = Regex("^[0-9a-fA-F]{16}$")
 
@@ -69,7 +71,18 @@ object PolicyStore {
             blockedWifiPackages = config.blockedWifiPackages.filterTo(LinkedHashSet()) { it.isNotBlank() },
             blockedMobilePackages = config.blockedMobilePackages.filterTo(LinkedHashSet()) { it.isNotBlank() },
             whitelistPackages = config.whitelistPackages.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toCollection(LinkedHashSet()),
-            statsRetentionDays = config.statsRetentionDays.coerceIn(7, 30)
+            statsRetentionDays = config.statsRetentionDays.coerceIn(7, 30),
+            trackerBlockEnabledPackages = config.trackerBlockEnabledPackages.filterTo(LinkedHashSet()) { it.isNotBlank() },
+            trackerBlockedDomains = config.trackerBlockedDomains.entries
+                .mapNotNull { (pkg, domains) ->
+                    val cleanedSet = domains.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toCollection(LinkedHashSet())
+                    if (pkg.isBlank() || cleanedSet.isEmpty()) null else pkg.trim() to cleanedSet
+                }.toMap(LinkedHashMap()),
+            trackerAllowedDomains = config.trackerAllowedDomains.entries
+                .mapNotNull { (pkg, domains) ->
+                    val cleanedSet = domains.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toCollection(LinkedHashSet())
+                    if (pkg.isBlank() || cleanedSet.isEmpty()) null else pkg.trim() to cleanedSet
+                }.toMap(LinkedHashMap())
         )
         configFile(context).writeText(json.encodeToString(cleaned))
         return cleaned
@@ -184,15 +197,36 @@ object PolicyStore {
         return parts.joinToString(";")
     }
 
+    fun buildTrackerGlobalConfB64(config: PermConfig): String {
+        val root = JSONObject()
+        val pkgs = (config.trackerBlockEnabledPackages + config.trackerBlockedDomains.keys + config.trackerAllowedDomains.keys)
+            .filter { it.isNotBlank() }
+            .sorted()
+        pkgs.forEach { pkg ->
+            val blocked = config.trackerBlockedDomains[pkg].orEmpty().filter { it.isNotBlank() }.sorted()
+            val allowed = config.trackerAllowedDomains[pkg].orEmpty().filter { it.isNotBlank() }.sorted()
+            val enabled = pkg in config.trackerBlockEnabledPackages && blocked.isNotEmpty()
+            if (!enabled && blocked.isEmpty() && allowed.isEmpty()) return@forEach
+            val obj = JSONObject()
+            obj.put("e", enabled)
+            if (blocked.isNotEmpty()) obj.put("b", JSONArray(blocked))
+            if (allowed.isNotEmpty()) obj.put("a", JSONArray(allowed))
+            root.put(pkg, obj)
+        }
+        return Base64.encodeToString(root.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    }
+
     /**
      * Atomically syncs policy.json to /data/system/permguard/policy.json via Root
-     * and writes compact motion sensor config to Settings.Global so both system_server
-     * and hooked app processes hot-reload without rebooting.
+     * and writes compact motion sensor & tracker blocker configs to Settings.Global
+     * so system_server and hooked app processes hot-reload without rebooting.
      */
     suspend fun syncToSystemServer(config: PermConfig): Boolean {
         val payload = buildSystemPolicyJson(config)
         val b64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val motionConf = buildMotionGlobalConf(config)
+        val trackerB64 = buildTrackerGlobalConfB64(config)
+        val trackerVer = System.currentTimeMillis().toString()
         val tmpPath = "${SystemPaths.POLICY_FILE}.tmp"
         val cmd = """
             mkdir -p ${SystemPaths.BASE_DIR} && \
@@ -202,7 +236,9 @@ object PolicyStore {
             chown 1000:1000 $tmpPath 2>/dev/null || true; \
             chmod 644 $tmpPath && \
             mv -f $tmpPath ${SystemPaths.POLICY_FILE} && \
-            (settings put global $MOTION_GLOBAL_KEY '$motionConf' 2>/dev/null || true)
+            (settings put global $MOTION_GLOBAL_KEY '$motionConf' 2>/dev/null || true) && \
+            (settings put global $TRACKER_GLOBAL_KEY '$trackerB64' 2>/dev/null || true) && \
+            (settings put global $TRACKER_GLOBAL_VER_KEY '$trackerVer' 2>/dev/null || true)
         """.trimIndent()
         return RootShell.exec(cmd, timeoutSec = 10).isSuccess
     }

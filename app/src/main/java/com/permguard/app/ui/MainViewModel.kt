@@ -29,6 +29,8 @@ import com.permguard.app.model.PermMode
 import com.permguard.app.model.PermSpec
 import com.permguard.app.model.PermTemplate
 import com.permguard.app.model.SystemHookStatus
+import com.permguard.app.noir.ApkScanner
+import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.root.ActiveBackend
 import com.permguard.app.root.AppManagerController
 import com.permguard.app.root.AppOpsController
@@ -71,6 +73,8 @@ data class MainUiState(
     val selectedAppMeta: AppMetaInfo? = null,
     val selectedAppAnalytics: AppAnalyticsSnapshot? = null,
     val selectedAppStatsRange: StatsRange = StatsRange.TODAY_24H,
+    val selectedAppAudit: AppAuditResult? = null,
+    val isScanningAppAudit: Boolean = false,
     val isDetailLoading: Boolean = false,
     val showOnboardingSheet: Boolean = false,
     val isRequestingAuth: Boolean = false,
@@ -90,6 +94,7 @@ data class MainUiState(
             addAll(config.spoofAndroidIdPackages)
             addAll(config.blockedWifiPackages)
             addAll(config.blockedMobilePackages)
+            addAll(config.trackerBlockEnabledPackages)
         }
 
     val managedAppCount: Int
@@ -490,6 +495,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedAppPkg = pkg,
                 selectedAppMeta = null,
                 selectedAppAnalytics = null,
+                selectedAppAudit = null,
+                isScanningAppAudit = false,
                 isDetailLoading = true
             )
         }
@@ -523,7 +530,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedAppPkg = null,
                 selectedAppOps = emptyList(),
                 selectedAppMeta = null,
-                selectedAppAnalytics = null
+                selectedAppAnalytics = null,
+                selectedAppAudit = null,
+                isScanningAppAudit = false
             )
         }
     }
@@ -1964,6 +1973,149 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 _uiState.update { it.copy(updateDownloadProgress = null) }
+            }
+        }
+    }
+
+    fun scanAppPrivacyAudit(pkg: String) {
+        if (_uiState.value.isScanningAppAudit) return
+        _uiState.update { it.copy(isScanningAppAudit = true) }
+        viewModelScope.launch {
+            try {
+                val ctx = getApplication<Application>()
+                val audit = ApkScanner.scanSingleApp(ctx, pkg)
+                _uiState.update {
+                    if (it.selectedAppPkg == pkg) {
+                        it.copy(
+                            selectedAppAudit = audit,
+                            isScanningAppAudit = false,
+                            snackbarMessage = if (audit != null) {
+                                "扫描完成：发现 ${audit.trackerSdks.size} 个追踪 SDK、${audit.trackerHosts.size} 个追踪域名"
+                            } else {
+                                "无法读取该应用安装包"
+                            }
+                        )
+                    } else {
+                        it.copy(isScanningAppAudit = false)
+                    }
+                }
+            } catch (_: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isScanningAppAudit = false,
+                        snackbarMessage = "隐私扫描失败，请稍后重试"
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
+        updateTrackerConfig(
+            transform = { cfg ->
+                val nextEnabled = cfg.trackerBlockEnabledPackages.toMutableSet().apply {
+                    if (enabled) add(pkg) else remove(pkg)
+                }
+                cfg.copy(trackerBlockEnabledPackages = nextEnabled)
+            },
+            message = if (enabled) "已开启追踪域名拦截（需在 LSPosed/Vector 勾选该应用作用域）" else "已关闭追踪域名拦截"
+        )
+    }
+
+    fun blockTrackerDomains(pkg: String, domains: Collection<String>, enableNow: Boolean = true) {
+        val cleaned = domains.mapNotNull { normalizeDomainRule(it) }.distinct()
+        if (cleaned.isEmpty()) {
+            _uiState.update { it.copy(snackbarMessage = "请输入有效的域名规则（例如 alog.umeng.com）") }
+            return
+        }
+        updateTrackerConfig(
+            transform = { cfg ->
+                val map = cfg.trackerBlockedDomains.toMutableMap()
+                val nextSet = (map[pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
+                map[pkg] = nextSet
+                val nextEnabled = if (enableNow) cfg.trackerBlockEnabledPackages + pkg else cfg.trackerBlockEnabledPackages
+                cfg.copy(
+                    trackerBlockedDomains = map,
+                    trackerBlockEnabledPackages = nextEnabled
+                )
+            },
+            message = "已添加 ${cleaned.size} 条拦截域名规则"
+        )
+    }
+
+    fun removeTrackerBlockedDomain(pkg: String, domain: String) {
+        updateTrackerConfig(
+            transform = { cfg ->
+                val map = cfg.trackerBlockedDomains.toMutableMap()
+                val nextSet = map[pkg].orEmpty() - domain
+                if (nextSet.isEmpty()) map.remove(pkg) else map[pkg] = nextSet
+                val nextEnabled = if (nextSet.isEmpty()) cfg.trackerBlockEnabledPackages - pkg else cfg.trackerBlockEnabledPackages
+                cfg.copy(
+                    trackerBlockedDomains = map,
+                    trackerBlockEnabledPackages = nextEnabled
+                )
+            },
+            message = "已移除拦截规则：$domain"
+        )
+    }
+
+    fun addTrackerAllowedDomain(pkg: String, domain: String) {
+        val cleaned = normalizeDomainRule(domain)
+        if (cleaned == null) {
+            _uiState.update { it.copy(snackbarMessage = "请输入有效的白名单域名") }
+            return
+        }
+        updateTrackerConfig(
+            transform = { cfg ->
+                val map = cfg.trackerAllowedDomains.toMutableMap()
+                val nextSet = (map[pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
+                map[pkg] = nextSet
+                cfg.copy(trackerAllowedDomains = map)
+            },
+            message = "已加入放行白名单：$cleaned"
+        )
+    }
+
+    fun removeTrackerAllowedDomain(pkg: String, domain: String) {
+        updateTrackerConfig(
+            transform = { cfg ->
+                val map = cfg.trackerAllowedDomains.toMutableMap()
+                val nextSet = map[pkg].orEmpty() - domain
+                if (nextSet.isEmpty()) map.remove(pkg) else map[pkg] = nextSet
+                cfg.copy(trackerAllowedDomains = map)
+            },
+            message = "已移除放行白名单：$domain"
+        )
+    }
+
+    private fun normalizeDomainRule(raw: String): String? {
+        var s = raw.trim().lowercase()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("wss://")
+            .removePrefix("ws://")
+        if (s.isEmpty() || !s.contains('.') || s.contains(' ')) return null
+        if (s.length > 160) s = s.take(160)
+        return s.trimEnd('/')
+    }
+
+    private fun updateTrackerConfig(
+        transform: (PermConfig) -> PermConfig,
+        message: String
+    ) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val saved = withContext(Dispatchers.IO) {
+                PolicyStore.saveConfig(ctx, transform(_uiState.value.config))
+            }
+            if (_uiState.value.rootAvailable) {
+                PolicyStore.syncToSystemServer(saved)
+            }
+            _uiState.update {
+                it.copy(
+                    config = saved,
+                    snackbarMessage = message
+                )
             }
         }
     }

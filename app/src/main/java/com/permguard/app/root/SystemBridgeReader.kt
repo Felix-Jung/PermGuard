@@ -81,16 +81,19 @@ object SystemBridgeReader {
             }
         }
 
-        // Also merge surgical AppMotionSensorHook events emitted via logcat (PermGuardSensor:I)
-        val sensorRes = PrivilegedShell.exec(
-            "logcat -d -v raw -s PermGuardSensor:I 2>/dev/null | tail -n $limit",
+        // Also merge surgical AppMotionSensorHook & AppTrackerBlockerHook events emitted via logcat
+        val logcatRes = PrivilegedShell.exec(
+            "logcat -d -v raw -s PermGuardSensor:I PermGuardTracker:I 2>/dev/null | tail -n $limit",
             timeoutSec = 6
         )
-        if (sensorRes.isSuccess && sensorRes.stdout.isNotBlank()) {
-            sensorRes.stdout.lineSequence().forEach { raw ->
+        if (logcatRes.isSuccess && logcatRes.stdout.isNotBlank()) {
+            logcatRes.stdout.lineSequence().forEach { raw ->
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty() || trimmed.startsWith("----")) return@forEach
-                val payload = trimmed.substringAfter("PermGuardSensor: ", trimmed).trim()
+                val payload = trimmed
+                    .substringAfter("PermGuardSensor: ", trimmed)
+                    .substringAfter("PermGuardTracker: ")
+                    .trim()
                 val parts = payload.split('|', limit = 5)
                 if (parts.size < 4) return@forEach
                 val ts = parts[0].trim().toLongOrNull() ?: return@forEach
