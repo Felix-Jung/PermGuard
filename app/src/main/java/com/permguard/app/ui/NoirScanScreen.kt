@@ -1,5 +1,6 @@
 package com.permguard.app.ui
 
+import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,6 +52,10 @@ import androidx.compose.ui.unit.sp
 import com.permguard.app.model.PermCatalog
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.RiskThresholds
+import com.permguard.app.noir.ScanSummary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -58,10 +64,12 @@ fun NoirScanScreen(
     onStartScan: () -> Unit,
     onBatchBlockTrackers: (List<AppAuditResult>) -> Unit,
     onAddAppsToScope: (Collection<String>) -> Unit = {},
+    onFullRescan: () -> Unit = {},
     onOpenApp: (String) -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
     val accent = PermPalette.accent(isDark)
+    val context = LocalContext.current
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val summary = state.noirSummary
     val scanning = state.noirScanning
@@ -85,6 +93,10 @@ fun NoirScanScreen(
         state.config.trackerBlockEnabledPackages
             .filter { state.config.trackerBlockedDomains[it].orEmpty().isNotEmpty() && !state.xposedScope.contains(it) }
             .sorted()
+    }
+    val staleApps = remember(state.apps, summary?.scannedAtMillis) {
+        val scannedAt = summary?.scannedAtMillis ?: return@remember emptyList()
+        state.apps.filter { !it.isSystem && it.lastUpdateTime > scannedAt }
     }
     val eligibleBatchApps = remember(trackerApps, state.config.whitelistPackages) {
         trackerApps.filterNot {
@@ -155,7 +167,7 @@ fun NoirScanScreen(
                     )
                 }
                 SoftPill(
-                    text = if (scanning) "扫描中…" else if (summary == null) "开始扫描" else "重新扫描",
+                    text = if (scanning) "扫描中…" else if (summary == null) "开始扫描" else "增量扫描",
                     bg = if (scanning) PermPalette.cardHigh(isDark) else accent,
                     textColor = if (scanning) PermPalette.textSecondary(isDark) else Color.White,
                     onClick = if (scanning) null else onStartScan
@@ -188,7 +200,7 @@ fun NoirScanScreen(
                                     scanning && progress != null ->
                                         "正在解析 ${progress.current}/${progress.total}：${progress.currentPackage}"
                                     summary != null ->
-                                        "共检查 ${summary.totalPackagesOnDevice} 款安装包 · 筛出 ${summary.candidatePackages} 款联网敏感应用"
+                                        "上次扫描 ${formatScanTime(summary.scannedAtMillis)} · 检查 ${summary.totalPackagesOnDevice} 款安装包 · 筛出 ${summary.candidatePackages} 款联网敏感应用"
                                     else ->
                                         "本机离线解析 DEX 域名与追踪 SDK，不上传任何数据"
                                 },
@@ -256,6 +268,37 @@ fun NoirScanScreen(
 
                     Spacer(Modifier.height(14.dp))
 
+                    if (summary != null && !scanning) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SoftPill(
+                                text = "完整重扫",
+                                bg = PermPalette.cardHigh(isDark),
+                                textColor = PermPalette.textPrimary(isDark),
+                                onClick = onFullRescan
+                            )
+                            SoftPill(
+                                text = "导出报告",
+                                bg = PermPalette.cardHigh(isDark),
+                                textColor = PermPalette.textPrimary(isDark),
+                                onClick = {
+                                    val report = buildNoirReportText(summary)
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "PermGuard 隐私扫描报告")
+                                        putExtra(Intent.EXTRA_TEXT, report)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(send, "导出隐私扫描报告"))
+                                    }
+                                }
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
+
                     if (summary == null && !scanning) {
                         Button(
                             onClick = onStartScan,
@@ -301,6 +344,41 @@ fun NoirScanScreen(
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        // 2a. New / updated apps since last scan
+        if (staleApps.isNotEmpty() && !scanning) {
+            item(key = "noir_stale_apps") {
+                BentoCard(contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${staleApps.size} 款应用在上次扫描后安装或更新",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = PermPalette.textPrimary(isDark)
+                            )
+                            Text(
+                                text = staleApps.take(4).joinToString("、") { it.label } +
+                                    if (staleApps.size > 4) " 等" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PermPalette.textSecondary(isDark),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        SoftPill(
+                            text = "增量扫描",
+                            bg = accent,
+                            textColor = Color.White,
+                            onClick = onStartScan
+                        )
                     }
                 }
             }

@@ -473,6 +473,7 @@ private fun PermGuardApp(
                                     onStartScan = { vm.startGlobalPrivacyScan() },
                                     onBatchBlockTrackers = { apps -> vm.applyNoirBatchBlockTrackers(apps) },
                                     onAddAppsToScope = { pkgs -> vm.addAppsToXposedScope(pkgs) },
+                                    onFullRescan = { vm.startGlobalPrivacyScan(fullRescan = true) },
                                     onOpenApp = { vm.openAppDetail(it) }
                                 )
 

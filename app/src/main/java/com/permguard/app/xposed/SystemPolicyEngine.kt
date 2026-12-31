@@ -86,7 +86,14 @@ object SystemPolicyEngine {
         val fakeLongitude: Double = 116.4074,
         val fakeLocationPackages: Set<String> = emptySet(),
         val spoofAndroidIdPackages: Set<String> = emptySet(),
-        val customAndroidIds: Map<String, String> = emptyMap()
+        val customAndroidIds: Map<String, String> = emptyMap(),
+        val trackerRules: Map<String, TrackerRule> = emptyMap()
+    )
+
+    data class TrackerRule(
+        val enabled: Boolean,
+        val blocked: Set<String>,
+        val allowed: Set<String>
     )
 
     enum class Action {
@@ -222,6 +229,27 @@ object SystemPolicyEngine {
         if (isProtectedPackage(pkg, uid)) return false
         val safePkg = pkg!!
         return safePkg in getSnapshot().spoofAndroidIdPackages
+    }
+
+    /**
+     * Builds the per-app hook config (motion sensor + tracker blackhole) for the calling app only.
+     * Returns null when the app has no rules so the response is indistinguishable from stock
+     * SettingsProvider behaviour for unknown call() methods.
+     */
+    fun hookConfFor(pkg: String?, uid: Int): AppHookConf? {
+        if (isProtectedPackage(pkg, uid)) return null
+        val safePkg = pkg!!
+        val snap = getSnapshot()
+        val motion = snap.appRules[safePkg]?.get("MOTION_SENSORS") ?: PermMode.DEFAULT
+        val tracker = snap.trackerRules[safePkg]
+        if (motion == PermMode.DEFAULT && tracker == null) return null
+        return AppHookConf(
+            version = snap.updatedMs,
+            motionMode = motion,
+            trackerEnabled = tracker?.enabled == true,
+            trackerBlocked = tracker?.blocked.orEmpty(),
+            trackerAllowed = tracker?.allowed.orEmpty()
+        )
     }
 
     private val secureRandom: SecureRandom by lazy { SecureRandom() }
@@ -379,6 +407,24 @@ object SystemPolicyEngine {
                 }
             }
 
+            val trackerRules = HashMap<String, TrackerRule>()
+            root.optJSONObject("trackerRules")?.let { trObj ->
+                val trPkgs = trObj.keys()
+                while (trPkgs.hasNext()) {
+                    val pkg = trPkgs.next().trim()
+                    val ruleObj = trObj.optJSONObject(pkg) ?: continue
+                    val blocked = parseStringSet(ruleObj.optJSONArray("b")).mapTo(HashSet()) { it.lowercase() }
+                    val allowed = parseStringSet(ruleObj.optJSONArray("a")).mapTo(HashSet()) { it.lowercase() }
+                    if (pkg.isNotEmpty() && (blocked.isNotEmpty() || allowed.isNotEmpty())) {
+                        trackerRules[pkg] = TrackerRule(
+                            enabled = ruleObj.optBoolean("e", false) && blocked.isNotEmpty(),
+                            blocked = blocked,
+                            allowed = allowed
+                        )
+                    }
+                }
+            }
+
             snapshot = PolicySnapshot(
                 updatedMs = updatedMs,
                 logAll = logAll,
@@ -392,7 +438,8 @@ object SystemPolicyEngine {
                 fakeLongitude = fakeLng,
                 fakeLocationPackages = fakeLocPkgs,
                 spoofAndroidIdPackages = spoofIdPkgs,
-                customAndroidIds = customIds
+                customAndroidIds = customIds,
+                trackerRules = trackerRules
             )
             lastFileMtime = mtime
             SystemEventLogger.writeStatusAsync(updatedMs)

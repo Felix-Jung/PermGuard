@@ -1,16 +1,11 @@
 package com.permguard.app.xposed
 
-import android.app.AndroidAppHelper
 import android.os.SystemClock
-import android.provider.Settings
-import android.util.Base64
 import android.util.Log
-import com.permguard.app.data.PolicyStore
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import org.json.JSONObject
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.URL
@@ -21,12 +16,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Surgical app-process tracker domain blackhole hook ported from NoirGuard.
  * Only activates for apps explicitly toggled on in PermGuard and checked in LSPosed/Vector scope.
- * Hot-reloads rules from Settings.Global (`permguard_tracker_conf` + `permguard_tracker_ver`).
+ * Rules are fetched per-caller from system_server via [HookPolicyClient] (never world-readable).
  */
 object AppTrackerBlockerHook {
 
     private const val LOG_TAG = "PermGuardTracker"
-    private const val CACHE_TTL_MS = 2000L
     private const val LOG_THROTTLE_MS = 5000L
 
     internal data class TrackerPolicy(
@@ -37,42 +31,6 @@ object AppTrackerBlockerHook {
 
     private val installed = AtomicBoolean(false)
     private val logThrottle = ConcurrentHashMap<String, Long>()
-
-    @Volatile
-    private var cachedPolicy: TrackerPolicy = TrackerPolicy()
-
-    @Volatile
-    private var cachedVersion: String? = null
-
-    @Volatile
-    private var lastFetchMonoMs: Long = 0L
-
-    internal fun parsePolicyForPackage(rawB64: String?, pkg: String): TrackerPolicy {
-        if (rawB64.isNullOrBlank() || pkg.isBlank()) return TrackerPolicy()
-        return try {
-            val jsonText = String(Base64.decode(rawB64, Base64.DEFAULT), Charsets.UTF_8)
-            val root = JSONObject(jsonText)
-            val obj = root.optJSONObject(pkg) ?: return TrackerPolicy()
-            val blocked = LinkedHashSet<String>()
-            obj.optJSONArray("b")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val v = arr.optString(i).trim().lowercase()
-                    if (v.isNotEmpty()) blocked.add(v)
-                }
-            }
-            val allowed = LinkedHashSet<String>()
-            obj.optJSONArray("a")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val v = arr.optString(i).trim().lowercase()
-                    if (v.isNotEmpty()) allowed.add(v)
-                }
-            }
-            val enabled = obj.optBoolean("e", false) && blocked.isNotEmpty()
-            TrackerPolicy(enabled = enabled, blockedRules = blocked, allowedRules = allowed)
-        } catch (_: Throwable) {
-            TrackerPolicy()
-        }
-    }
 
     fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
         val pkg = lpparam.packageName
@@ -177,24 +135,14 @@ object AppTrackerBlockerHook {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun resolvePolicy(pkg: String): TrackerPolicy {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastFetchMonoMs < CACHE_TTL_MS) {
-            return cachedPolicy
-        }
-        lastFetchMonoMs = now
-
-        val cr = runCatching { AndroidAppHelper.currentApplication()?.contentResolver }.getOrNull()
-            ?: return cachedPolicy
-        val ver = runCatching { Settings.Global.getString(cr, PolicyStore.TRACKER_GLOBAL_VER_KEY) }.getOrNull()
-        if (ver != null && ver == cachedVersion) {
-            return cachedPolicy
-        }
-        val rawB64 = runCatching { Settings.Global.getString(cr, PolicyStore.TRACKER_GLOBAL_KEY) }.getOrNull()
-        cachedVersion = ver
-        val parsed = parsePolicyForPackage(rawB64, pkg)
-        cachedPolicy = parsed
-        return parsed
+        val conf = HookPolicyClient.get(null)
+        return TrackerPolicy(
+            enabled = conf.trackerEnabled && conf.trackerBlocked.isNotEmpty(),
+            blockedRules = conf.trackerBlocked,
+            allowedRules = conf.trackerAllowed
+        )
     }
 
     private fun logThrottled(pkg: String, hostOrPath: String, rule: String) {

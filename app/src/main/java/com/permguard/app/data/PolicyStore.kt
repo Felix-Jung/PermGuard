@@ -16,9 +16,13 @@ import java.io.File
 
 object PolicyStore {
 
-    const val MOTION_GLOBAL_KEY = "permguard_motion_conf"
-    const val TRACKER_GLOBAL_KEY = "permguard_tracker_conf"
-    const val TRACKER_GLOBAL_VER_KEY = "permguard_tracker_ver"
+    /** Legacy world-readable Settings.Global keys from <= v1.3.1; now only deleted on sync. */
+    private const val LEGACY_MOTION_KEY = "permguard_motion_conf"
+    private const val LEGACY_TRACKER_KEY = "permguard_tracker_conf"
+    private const val LEGACY_TRACKER_VER_KEY = "permguard_tracker_ver"
+
+    @Volatile
+    private var legacyGlobalKeysCleaned = false
 
     private val ANDROID_ID_HEX_REGEX = Regex("^[0-9a-fA-F]{16}$")
 
@@ -174,35 +178,12 @@ object PolicyStore {
             }
         }
         root.put("apps", appsObj)
-        return root.toString()
-    }
 
-    /**
-     * Builds the compact Settings.Global payload consumed by AppMotionSensorHook in hooked app processes:
-     * e.g. `strictBg=1;pkg1:ignore;pkg2:deny;pkg3:foreground`.
-     */
-    fun buildMotionGlobalConf(config: PermConfig): String {
-        val parts = ArrayList<String>()
-        if (config.strictBackgroundMode) {
-            parts.add("strictBg=1")
-        }
-        config.appRules.keys.sorted().forEach { pkg ->
-            val mode = config.appRules[pkg]?.get("MOTION_SENSORS") ?: return@forEach
-            if (mode == PermMode.DEFAULT) return@forEach
-            val safePkg = pkg.replace(Regex("[^a-zA-Z0-9._-]"), "")
-            if (safePkg.isNotEmpty()) {
-                parts.add("$safePkg:${mode.wire}")
-            }
-        }
-        return parts.joinToString(";")
-    }
-
-    fun buildTrackerGlobalConfB64(config: PermConfig): String {
-        val root = JSONObject()
-        val pkgs = (config.trackerBlockEnabledPackages + config.trackerBlockedDomains.keys + config.trackerAllowedDomains.keys)
+        val trackerObj = JSONObject()
+        val trackerPkgs = (config.trackerBlockEnabledPackages + config.trackerBlockedDomains.keys + config.trackerAllowedDomains.keys)
             .filter { it.isNotBlank() }
             .sorted()
-        pkgs.forEach { pkg ->
+        trackerPkgs.forEach { pkg ->
             val blocked = config.trackerBlockedDomains[pkg].orEmpty().filter { it.isNotBlank() }.sorted()
             val allowed = config.trackerAllowedDomains[pkg].orEmpty().filter { it.isNotBlank() }.sorted()
             val enabled = pkg in config.trackerBlockEnabledPackages && blocked.isNotEmpty()
@@ -211,22 +192,21 @@ object PolicyStore {
             obj.put("e", enabled)
             if (blocked.isNotEmpty()) obj.put("b", JSONArray(blocked))
             if (allowed.isNotEmpty()) obj.put("a", JSONArray(allowed))
-            root.put(pkg, obj)
+            trackerObj.put(pkg, obj)
         }
-        return Base64.encodeToString(root.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        root.put("trackerRules", trackerObj)
+        return root.toString()
     }
 
     /**
-     * Atomically syncs policy.json to /data/system/permguard/policy.json via Root
-     * and writes compact motion sensor & tracker blocker configs to Settings.Global
-     * so system_server and hooked app processes hot-reload without rebooting.
+     * Atomically syncs policy.json to /data/system/permguard/policy.json via Root.
+     * system_server hot-reloads it, and hooked app processes fetch ONLY their own
+     * motion/tracker rules through the SettingsProvider call() channel (see HookPolicyClient),
+     * so no rule data is ever exposed through world-readable Settings tables.
      */
     suspend fun syncToSystemServer(config: PermConfig): Boolean {
         val payload = buildSystemPolicyJson(config)
         val b64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        val motionConf = buildMotionGlobalConf(config)
-        val trackerB64 = buildTrackerGlobalConfB64(config)
-        val trackerVer = System.currentTimeMillis().toString()
         val tmpPath = "${SystemPaths.POLICY_FILE}.tmp"
         val cmd = """
             mkdir -p ${SystemPaths.BASE_DIR} && \
@@ -235,11 +215,18 @@ object PolicyStore {
             printf '%s' '$b64' | base64 -d > $tmpPath && \
             chown 1000:1000 $tmpPath 2>/dev/null || true; \
             chmod 644 $tmpPath && \
-            mv -f $tmpPath ${SystemPaths.POLICY_FILE} && \
-            (settings put global $MOTION_GLOBAL_KEY '$motionConf' 2>/dev/null || true) && \
-            (settings put global $TRACKER_GLOBAL_KEY '$trackerB64' 2>/dev/null || true) && \
-            (settings put global $TRACKER_GLOBAL_VER_KEY '$trackerVer' 2>/dev/null || true)
+            mv -f $tmpPath ${SystemPaths.POLICY_FILE}
         """.trimIndent()
-        return RootShell.exec(cmd, timeoutSec = 10).isSuccess
+        val ok = RootShell.exec(cmd, timeoutSec = 10).isSuccess
+        if (ok && !legacyGlobalKeysCleaned) {
+            legacyGlobalKeysCleaned = true
+            RootShell.exec(
+                "settings delete global $LEGACY_MOTION_KEY >/dev/null 2>&1; " +
+                    "settings delete global $LEGACY_TRACKER_KEY >/dev/null 2>&1; " +
+                    "settings delete global $LEGACY_TRACKER_VER_KEY >/dev/null 2>&1; true",
+                timeoutSec = 10
+            )
+        }
+        return ok
     }
 }

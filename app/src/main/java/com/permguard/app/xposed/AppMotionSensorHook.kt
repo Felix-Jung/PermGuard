@@ -4,9 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.hardware.Sensor
 import android.os.SystemClock
-import android.provider.Settings
 import android.util.Log
-import com.permguard.app.data.PolicyStore
 import com.permguard.app.model.PermMode
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -20,12 +18,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Blocks ONLY gravity/accelerometer/gyroscope/linear-acceleration/rotation-vector/significant-motion
  * while keeping Light, Proximity, Pressure, Magnetic Field, etc. completely untouched.
  *
- * Hot-reloads policy from Settings.Global (`permguard_motion_conf`) with a 2s cache.
+ * Rules are fetched per-caller from system_server via [HookPolicyClient] (2s cache, never world-readable).
  */
 object AppMotionSensorHook {
 
     private const val LOG_TAG = "PermGuardSensor"
-    private const val CACHE_TTL_MS = 2000L
     private const val LOG_THROTTLE_MS = 2000L
 
     val BLOCKED_MOTION_TYPES: Set<Int> = setOf(
@@ -46,26 +43,7 @@ object AppMotionSensorHook {
     private val installed = AtomicBoolean(false)
     private val logThrottle = ConcurrentHashMap<String, Long>()
 
-    @Volatile
-    private var cachedMode: PermMode = PermMode.DEFAULT
-
-    @Volatile
-    private var lastFetchMonoMs: Long = 0L
-
     fun isMotionSensorType(type: Int): Boolean = type in BLOCKED_MOTION_TYPES
-
-    internal fun parseModeForPackage(raw: String?, pkg: String): PermMode {
-        if (raw.isNullOrBlank() || pkg.isBlank()) return PermMode.DEFAULT
-        val prefix = "$pkg:"
-        raw.split(';').forEach { token ->
-            val trimmed = token.trim()
-            if (trimmed.startsWith(prefix)) {
-                val wire = trimmed.substring(prefix.length)
-                return PermMode.fromWire(wire)
-            }
-        }
-        return PermMode.DEFAULT
-    }
 
     fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
         val pkg = lpparam.packageName
@@ -129,20 +107,9 @@ object AppMotionSensorHook {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun resolveMode(sensorManagerObj: Any?, pkg: String): PermMode {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastFetchMonoMs < CACHE_TTL_MS) {
-            return cachedMode
-        }
-        lastFetchMonoMs = now
-
-        val ctx = extractContext(sensorManagerObj) ?: return cachedMode
-        val raw = runCatching {
-            Settings.Global.getString(ctx.contentResolver, PolicyStore.MOTION_GLOBAL_KEY)
-        }.getOrNull()
-        val parsed = parseModeForPackage(raw, pkg)
-        cachedMode = parsed
-        return parsed
+        return HookPolicyClient.get(extractContext(sensorManagerObj)).motionMode
     }
 
     private fun extractContext(sensorManagerObj: Any?): Context? {

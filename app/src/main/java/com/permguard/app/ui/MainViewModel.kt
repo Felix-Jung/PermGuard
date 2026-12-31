@@ -33,6 +33,7 @@ import com.permguard.app.noir.ApkScanner
 import com.permguard.app.noir.AppAuditResult
 import com.permguard.app.noir.ScanProgress
 import com.permguard.app.noir.ScanSummary
+import com.permguard.app.noir.NoirScanStore
 import com.permguard.app.root.ActiveBackend
 import com.permguard.app.root.AppManagerController
 import com.permguard.app.root.AppOpsController
@@ -83,7 +84,6 @@ data class MainUiState(
     val noirSummary: ScanSummary? = null,
     val noirScanning: Boolean = false,
     val noirProgress: ScanProgress? = null,
-    val showGlobalNoirSheet: Boolean = false,
     val isDetailLoading: Boolean = false,
     val showOnboardingSheet: Boolean = false,
     val isRequestingAuth: Boolean = false,
@@ -178,7 +178,7 @@ data class MainUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    internal val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private val onboardingPrefs by lazy {
@@ -211,6 +211,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermissionListener) }
         refreshAll()
+        viewModelScope.launch {
+            val savedScan = withContext(Dispatchers.IO) { NoirScanStore.load(getApplication()) }
+            if (savedScan != null && _uiState.value.noirSummary == null) {
+                _uiState.update { it.copy(noirSummary = savedScan) }
+            }
+        }
         viewModelScope.launch {
             // Wait briefly for initial config load before silent auto-check
             kotlinx.coroutines.delay(1_500L)
@@ -248,7 +254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 XposedScopeStatus()
             }
             val events = if (capabilities.backend == ActiveBackend.ROOT) {
-                SystemBridgeReader.readRecentEvents(400)
+                SystemBridgeReader.readRecentEvents(400, ctx)
             } else {
                 emptyList()
             }
@@ -411,6 +417,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+                if (next.backend == ActiveBackend.ROOT) {
+                    // Promptly archive volatile logcat hook events on every return to foreground
+                    refreshLogs()
+                }
             }
 
             // Silently refresh currently open app's live runtime/AppOps state on return from System Settings
@@ -455,7 +465,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 versionName = pi.versionName ?: "",
                 firstInstallTime = pi.firstInstallTime,
                 declaredPermissions = declaredPerms,
-                isDisabled = !ai.enabled
+                isDisabled = !ai.enabled,
+                lastUpdateTime = pi.lastUpdateTime
             )
         }.sortedWith(compareBy<InstalledAppInfo> { it.isSystem }.thenBy { it.label.lowercase() })
     }
@@ -1510,7 +1521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             if (_uiState.value.capabilities.backend == ActiveBackend.ROOT) {
-                SystemBridgeReader.clearEvents()
+                SystemBridgeReader.clearEvents(ctx)
             }
             val globalRange = _uiState.value.globalStatsRange
             val selPkg = _uiState.value.selectedAppPkg
@@ -1799,7 +1810,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (_uiState.value.capabilities.backend != ActiveBackend.ROOT) return@launch
             val ctx = getApplication<Application>()
-            val events = SystemBridgeReader.readRecentEvents(400)
+            val events = SystemBridgeReader.readRecentEvents(400, ctx)
             val status = SystemBridgeReader.readHookStatus()
             val globalRange = _uiState.value.globalStatsRange
             val selPkg = _uiState.value.selectedAppPkg
@@ -1837,7 +1848,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearLogs() {
         viewModelScope.launch {
             if (!_uiState.value.rootAvailable) return@launch
-            val ok = SystemBridgeReader.clearEvents()
+            val ok = SystemBridgeReader.clearEvents(getApplication())
             _uiState.update {
                 it.copy(
                     events = if (ok) emptyList() else it.events,
@@ -1874,379 +1885,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setAutoCheckUpdate(enabled: Boolean) {
-        viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val saved = withContext(Dispatchers.IO) {
-                PolicyStore.saveConfig(ctx, _uiState.value.config.copy(autoCheckUpdate = enabled))
-            }
-            _uiState.update {
-                it.copy(
-                    config = saved,
-                    snackbarMessage = if (enabled) "已开启启动时自动检测更新" else "已关闭自动检测更新"
-                )
-            }
-        }
-    }
-
-    fun checkForUpdates(manual: Boolean) {
-        val current = _uiState.value
-        if (current.isCheckingUpdate) return
-        val now = System.currentTimeMillis()
-        if (!manual) {
-            if (!current.config.autoCheckUpdate) return
-            if (now - current.config.lastUpdateCheckMs < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isCheckingUpdate = true) }
-            try {
-                val result = UpdateChecker.checkLatestRelease(currentVersion = BuildConfig.VERSION_NAME)
-                val ctx = getApplication<Application>()
-                val saved = withContext(Dispatchers.IO) {
-                    PolicyStore.saveConfig(ctx, _uiState.value.config.copy(lastUpdateCheckMs = System.currentTimeMillis()))
-                }
-                _uiState.update { it.copy(config = saved) }
-                result.onSuccess { release ->
-                    when {
-                        release == null -> {
-                            if (manual) {
-                                _uiState.update {
-                                    it.copy(snackbarMessage = "当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
-                                }
-                            }
-                        }
-                        !manual && release.tagName == saved.ignoredUpdateTag -> Unit
-                        else -> _uiState.update { it.copy(availableUpdate = release) }
-                    }
-                }.onFailure { err ->
-                    if (manual) {
-                        val reason = err.message?.takeIf { it.isNotBlank() && it.any { ch -> ch.code in 0x4E00..0x9FFF } }
-                            ?: "请检查网络连接"
-                        _uiState.update { it.copy(snackbarMessage = "检查更新失败：$reason") }
-                    }
-                }
-            } finally {
-                _uiState.update { it.copy(isCheckingUpdate = false) }
-            }
-        }
-    }
-
-    fun dismissUpdateDialog() {
-        _uiState.update { it.copy(availableUpdate = null) }
-    }
-
-    fun ignoreUpdateVersion(tagName: String) {
-        viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val saved = withContext(Dispatchers.IO) {
-                PolicyStore.saveConfig(ctx, _uiState.value.config.copy(ignoredUpdateTag = tagName))
-            }
-            _uiState.update {
-                it.copy(
-                    config = saved,
-                    availableUpdate = null,
-                    snackbarMessage = "已忽略版本 $tagName 的提醒"
-                )
-            }
-        }
-    }
-
-    fun downloadAndInstallUpdate(release: ReleaseInfo) {
-        if (_uiState.value.updateDownloadProgress != null) return
-        val url = release.apkDownloadUrl
-        if (url.isNullOrBlank()) {
-            _uiState.update {
-                it.copy(snackbarMessage = "该版本未附带直链 APK，请点「浏览器打开」前往 Release 下载")
-            }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(updateDownloadProgress = 0f) }
-            try {
-                val ctx = getApplication<Application>()
-                val fileResult = UpdateChecker.downloadApk(
-                    context = ctx,
-                    downloadUrl = url,
-                    fileName = release.apkFileName ?: "PermGuard-${release.tagName}.apk",
-                    onProgress = { progress ->
-                        _uiState.update { it.copy(updateDownloadProgress = progress) }
-                    }
-                )
-                fileResult.onSuccess { apkFile ->
-                    val launched = runCatching {
-                        UpdateChecker.launchApkInstaller(ctx, apkFile)
-                    }.getOrDefault(false)
-                    _uiState.update {
-                        it.copy(
-                            snackbarMessage = if (launched) {
-                                "下载完成，已打开系统安装界面"
-                            } else {
-                                "请先允许「安装未知应用」权限，授权后再次点击即可安装"
-                            }
-                        )
-                    }
-                }.onFailure { err ->
-                    val reason = err.message?.takeIf { it.isNotBlank() && it.any { ch -> ch.code in 0x4E00..0x9FFF } }
-                        ?: "网络异常"
-                    _uiState.update {
-                        it.copy(snackbarMessage = "下载失败：$reason，可改点「浏览器打开」")
-                    }
-                }
-            } finally {
-                _uiState.update { it.copy(updateDownloadProgress = null) }
-            }
-        }
-    }
-
-    fun scanAppPrivacyAudit(pkg: String) {
-        if (_uiState.value.isScanningAppAudit) return
-        _uiState.update { it.copy(isScanningAppAudit = true) }
-        viewModelScope.launch {
-            try {
-                val ctx = getApplication<Application>()
-                val audit = ApkScanner.scanSingleApp(ctx, pkg)
-                _uiState.update {
-                    if (it.selectedAppPkg == pkg) {
-                        it.copy(
-                            selectedAppAudit = audit,
-                            isScanningAppAudit = false,
-                            snackbarMessage = if (audit != null) {
-                                "扫描完成：发现 ${audit.trackerSdks.size} 个追踪 SDK、${audit.trackerHosts.size} 个追踪域名"
-                            } else {
-                                "无法读取该应用安装包"
-                            }
-                        )
-                    } else {
-                        it.copy(isScanningAppAudit = false)
-                    }
-                }
-            } catch (_: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        isScanningAppAudit = false,
-                        snackbarMessage = "隐私扫描失败，请稍后重试"
-                    )
-                }
-            }
-        }
-    }
-
-    fun toggleAppTrackerBlocking(pkg: String, enabled: Boolean) {
-        val inScope = _uiState.value.xposedScope.contains(pkg)
-        val msg = when {
-            !enabled -> "已关闭追踪域名拦截"
-            inScope -> "已开启追踪域名拦截（作用域已就绪，重启目标应用即生效）"
-            _uiState.value.xposedScope.cliAvailable -> "规则已保存，但该应用未勾作用域（点下方按钮一键加入）"
-            else -> "规则已保存；需在 LSPosed/Vector 勾选该应用并重启后才会真正生效"
-        }
-        updateTrackerConfig(
-            transform = { cfg ->
-                val nextEnabled = cfg.trackerBlockEnabledPackages.toMutableSet().apply {
-                    if (enabled) add(pkg) else remove(pkg)
-                }
-                cfg.copy(trackerBlockEnabledPackages = nextEnabled)
-            },
-            message = msg
-        )
-    }
-
-    fun addAppsToXposedScope(pkgs: Collection<String>) {
-        viewModelScope.launch {
-            val result = XposedScopeController.addPackagesToScope(pkgs, forceStop = true)
-            val refreshed = XposedScopeController.readScope()
-            _uiState.update { state ->
-                val msg = result.fold(
-                    onSuccess = { count -> "已将 $count 款应用加入作用域并重启，下次打开即生效" },
-                    onFailure = { err ->
-                        val reason = err.message?.takeIf { m -> m.any { ch -> ch.code in 0x4E00..0x9FFF } }
-                            ?: "请前往 LSPosed/Vector 手动勾选"
-                        "添加作用域失败：$reason"
-                    }
-                )
-                state.copy(xposedScope = refreshed, snackbarMessage = msg)
-            }
-        }
-    }
-
-    fun blockTrackerDomains(pkg: String, domains: Collection<String>, enableNow: Boolean = true) {
-        val cleaned = domains.mapNotNull { normalizeDomainRule(it) }.distinct()
-        if (cleaned.isEmpty()) {
-            _uiState.update { it.copy(snackbarMessage = "请输入有效的域名规则（例如 alog.umeng.com）") }
-            return
-        }
-        updateTrackerConfig(
-            transform = { cfg ->
-                val map = cfg.trackerBlockedDomains.toMutableMap()
-                val nextSet = (map[pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
-                map[pkg] = nextSet
-                val nextEnabled = if (enableNow) cfg.trackerBlockEnabledPackages + pkg else cfg.trackerBlockEnabledPackages
-                cfg.copy(
-                    trackerBlockedDomains = map,
-                    trackerBlockEnabledPackages = nextEnabled
-                )
-            },
-            message = "已添加 ${cleaned.size} 条拦截域名规则"
-        )
-    }
-
-    fun removeTrackerBlockedDomain(pkg: String, domain: String) {
-        updateTrackerConfig(
-            transform = { cfg ->
-                val map = cfg.trackerBlockedDomains.toMutableMap()
-                val nextSet = map[pkg].orEmpty() - domain
-                if (nextSet.isEmpty()) map.remove(pkg) else map[pkg] = nextSet
-                val nextEnabled = if (nextSet.isEmpty()) cfg.trackerBlockEnabledPackages - pkg else cfg.trackerBlockEnabledPackages
-                cfg.copy(
-                    trackerBlockedDomains = map,
-                    trackerBlockEnabledPackages = nextEnabled
-                )
-            },
-            message = "已移除拦截规则：$domain"
-        )
-    }
-
-    fun addTrackerAllowedDomain(pkg: String, domain: String) {
-        val cleaned = normalizeDomainRule(domain)
-        if (cleaned == null) {
-            _uiState.update { it.copy(snackbarMessage = "请输入有效的白名单域名") }
-            return
-        }
-        updateTrackerConfig(
-            transform = { cfg ->
-                val map = cfg.trackerAllowedDomains.toMutableMap()
-                val nextSet = (map[pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
-                map[pkg] = nextSet
-                cfg.copy(trackerAllowedDomains = map)
-            },
-            message = "已加入放行白名单：$cleaned"
-        )
-    }
-
-    fun removeTrackerAllowedDomain(pkg: String, domain: String) {
-        updateTrackerConfig(
-            transform = { cfg ->
-                val map = cfg.trackerAllowedDomains.toMutableMap()
-                val nextSet = map[pkg].orEmpty() - domain
-                if (nextSet.isEmpty()) map.remove(pkg) else map[pkg] = nextSet
-                cfg.copy(trackerAllowedDomains = map)
-            },
-            message = "已移除放行白名单：$domain"
-        )
-    }
-
-    private fun normalizeDomainRule(raw: String): String? {
-        var s = raw.trim().lowercase()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .removePrefix("wss://")
-            .removePrefix("ws://")
-        if (s.isEmpty() || !s.contains('.') || s.contains(' ')) return null
-        if (s.length > 160) s = s.take(160)
-        return s.trimEnd('/')
-    }
-
-    private fun updateTrackerConfig(
-        transform: (PermConfig) -> PermConfig,
-        message: String
-    ) {
-        viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val saved = withContext(Dispatchers.IO) {
-                PolicyStore.saveConfig(ctx, transform(_uiState.value.config))
-            }
-            if (_uiState.value.rootAvailable) {
-                PolicyStore.syncToSystemServer(saved)
-            }
-            _uiState.update {
-                it.copy(
-                    config = saved,
-                    snackbarMessage = message
-                )
-            }
-        }
-    }
-
-    fun openGlobalNoirScan() {
-        _uiState.update { it.copy(showGlobalNoirSheet = true) }
-        if (_uiState.value.noirSummary == null && !_uiState.value.noirScanning) {
-            startGlobalPrivacyScan()
-        }
-    }
-
-    fun dismissGlobalNoirScan() {
-        _uiState.update { it.copy(showGlobalNoirSheet = false) }
-    }
-
-    fun startGlobalPrivacyScan() {
-        if (_uiState.value.noirScanning) return
-        _uiState.update { it.copy(noirScanning = true, noirProgress = null) }
-        viewModelScope.launch {
-            try {
-                val ctx = getApplication<Application>()
-                val finalSummary = ApkScanner.scanDevice(
-                    context = ctx,
-                    onProgress = { prog ->
-                        _uiState.update { it.copy(noirProgress = prog) }
-                    },
-                    onPartialSummary = { partial ->
-                        _uiState.update { it.copy(noirSummary = partial) }
-                    }
-                )
-                _uiState.update {
-                    it.copy(
-                        noirSummary = finalSummary,
-                        noirScanning = false,
-                        noirProgress = null,
-                        snackbarMessage = "全机扫描完成：${finalSummary.candidatePackages} 款候选 · ${finalSummary.highRiskCount} 款高风险 · ${finalSummary.uniqueTrackerDomains.size} 个追踪域名"
-                    )
-                }
-            } catch (err: Throwable) {
-                val msg = err.message?.takeIf { it.isNotBlank() && it.any { ch -> ch.code in 0x4E00..0x9FFF } }
-                    ?: "全机扫描失败，请确认已授予应用列表权限"
-                _uiState.update {
-                    it.copy(
-                        noirScanning = false,
-                        noirProgress = null,
-                        snackbarMessage = msg
-                    )
-                }
-            }
-        }
-    }
-
-    fun applyNoirBatchBlockTrackers(results: List<AppAuditResult>) {
-        val whitelist = _uiState.value.config.whitelistPackages
-        val targets = results.filter {
-            it.trackerHosts.isNotEmpty() &&
-                !PermCatalog.isFrameworkExcludedFromBulk(it.pkg) &&
-                it.pkg !in whitelist
-        }
-        if (targets.isEmpty()) {
-            _uiState.update { it.copy(snackbarMessage = "没有可批量拦截的追踪域名") }
-            return
-        }
-        var totalDomains = 0
-        updateTrackerConfig(
-            transform = { cfg ->
-                val map = cfg.trackerBlockedDomains.toMutableMap()
-                val enabled = cfg.trackerBlockEnabledPackages.toMutableSet()
-                targets.forEach { app ->
-                    val cleaned = app.trackerHosts.mapNotNull { normalizeDomainRule(it) }
-                    if (cleaned.isNotEmpty()) {
-                        val merged = (map[app.pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
-                        map[app.pkg] = merged
-                        enabled.add(app.pkg)
-                        totalDomains += cleaned.size
-                    }
-                }
-                cfg.copy(
-                    trackerBlockedDomains = map,
-                    trackerBlockEnabledPackages = enabled
-                )
-            },
-            message = "已为 ${targets.size} 款应用添加拦截规则（请在 LSPosed/Vector 按需勾选目标应用）"
-        )
-    }
 }
 
 private data class LoadedAnalyticsBundle(

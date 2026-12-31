@@ -68,6 +68,7 @@ object ApkScanner {
 
     suspend fun scanDevice(
         context: Context,
+        previous: List<AppAuditResult> = emptyList(),
         onProgress: (ScanProgress) -> Unit = {},
         onPartialSummary: (ScanSummary) -> Unit = {}
     ): ScanSummary = withContext(Dispatchers.IO) {
@@ -118,11 +119,51 @@ object ApkScanner {
             )
         )
 
+        val previousByPkg = previous.associateBy { it.pkg }
+        var reusedCount = 0
+
+        fun emitPartial(idx: Int) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (idx == 0 || idx == candidates.lastIndex || nowMs - lastEmitMs >= 200L) {
+                lastEmitMs = nowMs
+                val snapshotSorted = results.sortedWith(
+                    compareByDescending<AppAuditResult> { it.score }
+                        .thenByDescending { it.trackerHosts.size }
+                        .thenBy { it.pkg }
+                )
+                onPartialSummary(
+                    ScanSummary(
+                        scannedAtMillis = System.currentTimeMillis(),
+                        totalPackagesOnDevice = totalPackages,
+                        candidatePackages = results.size,
+                        highRiskCount = highRiskRunning,
+                        uniqueTrackerDomains = uniqueTrackers.sorted(),
+                        apps = snapshotSorted,
+                        reusedCount = reusedCount
+                    )
+                )
+            }
+        }
+
         candidates.forEachIndexed { idx, pkgInfo ->
             val pkg = pkgInfo.packageName
             val appInfo = pkgInfo.applicationInfo
             val appName = appInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
             onProgress(ScanProgress(idx + 1, candidates.size, appName))
+
+            // Incremental scan: reuse previous result when the package is unchanged
+            val prev = previousByPkg[pkg]
+            if (prev != null && prev.lastUpdateTime > 0L &&
+                prev.lastUpdateTime == pkgInfo.lastUpdateTime &&
+                prev.versionCode == versionCodeOf(pkgInfo)
+            ) {
+                results += prev.copy(appName = appName)
+                uniqueTrackers.addAll(prev.trackerHosts)
+                if (prev.score >= RiskThresholds.HIGH_RISK_SCORE) highRiskRunning++
+                reusedCount++
+                emitPartial(idx)
+                return@forEachIndexed
+            }
 
             val allPerms = pkgInfo.requestedPermissions.orEmpty().map { it.substringAfterLast('.') }
             val sensitivePerms = allPerms.filter { it in Rules.SENSITIVE }.distinct()
@@ -209,30 +250,13 @@ object ApkScanner {
                 score = score,
                 scoreReasons = breakdown,
                 recommendations = recommendations,
-                endpointsTruncated = dexScan.truncated
+                endpointsTruncated = dexScan.truncated,
+            lastUpdateTime = pkgInfo.lastUpdateTime
             )
             results += entry
             if (score >= RiskThresholds.HIGH_RISK_SCORE) highRiskRunning++
 
-            val nowMs = SystemClock.elapsedRealtime()
-            if (idx == 0 || idx == candidates.lastIndex || nowMs - lastEmitMs >= 200L) {
-                lastEmitMs = nowMs
-                val snapshotSorted = results.sortedWith(
-                    compareByDescending<AppAuditResult> { it.score }
-                        .thenByDescending { it.trackerHosts.size }
-                        .thenBy { it.pkg }
-                )
-                onPartialSummary(
-                    ScanSummary(
-                        scannedAtMillis = System.currentTimeMillis(),
-                        totalPackagesOnDevice = totalPackages,
-                        candidatePackages = results.size,
-                        highRiskCount = highRiskRunning,
-                        uniqueTrackerDomains = uniqueTrackers.sorted(),
-                        apps = snapshotSorted
-                    )
-                )
-            }
+            emitPartial(idx)
         }
 
         val sorted = results.sortedWith(
@@ -247,7 +271,8 @@ object ApkScanner {
             candidatePackages = candidates.size,
             highRiskCount = sorted.count { it.score >= RiskThresholds.HIGH_RISK_SCORE },
             uniqueTrackerDomains = uniqueTrackers.sorted(),
-            apps = sorted
+            apps = sorted,
+            reusedCount = reusedCount
         )
     }
 
@@ -345,8 +370,18 @@ object ApkScanner {
             score = score,
             scoreReasons = breakdown,
             recommendations = recommendations,
-            endpointsTruncated = dexScan.truncated
+            endpointsTruncated = dexScan.truncated,
+            lastUpdateTime = pkgInfo.lastUpdateTime
         )
+    }
+
+    private fun versionCodeOf(pkgInfo: PackageInfo): Long {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.versionCode.toLong()
+        }
     }
 
     private fun getInstalledPackages(pm: PackageManager): List<PackageInfo> {

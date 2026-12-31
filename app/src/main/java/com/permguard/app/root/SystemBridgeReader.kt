@@ -1,8 +1,12 @@
 package com.permguard.app.root
 
+import android.content.Context
+import com.permguard.app.data.HookEventArchive
 import com.permguard.app.model.PermEvent
 import com.permguard.app.model.SystemHookStatus
 import com.permguard.app.model.SystemPaths
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
@@ -44,7 +48,7 @@ object SystemBridgeReader {
         }
     }
 
-    suspend fun readRecentEvents(limit: Int = 400): List<PermEvent> {
+    suspend fun readRecentEvents(limit: Int = 400, context: Context? = null): List<PermEvent> {
         val backend = PrivilegedShell.resolveActiveBackend()
         if (backend == ActiveBackend.NONE) return emptyList()
 
@@ -86,6 +90,7 @@ object SystemBridgeReader {
             "logcat -d -v raw -s PermGuardSensor:I PermGuardTracker:I 2>/dev/null | tail -n $limit",
             timeoutSec = 6
         )
+        val hookEvents = ArrayList<PermEvent>()
         if (logcatRes.isSuccess && logcatRes.stdout.isNotBlank()) {
             logcatRes.stdout.lineSequence().forEach { raw ->
                 val trimmed = raw.trim()
@@ -103,7 +108,7 @@ object SystemBridgeReader {
                 val action = parts[3].trim()
                 val detail = parts.getOrNull(4)?.trim().orEmpty()
                 if (pkg.isNotEmpty() && op.isNotEmpty() && action.isNotEmpty()) {
-                    list.add(
+                    hookEvents.add(
                         PermEvent(
                             ts = ts,
                             pkg = pkg,
@@ -118,13 +123,26 @@ object SystemBridgeReader {
             }
         }
 
+        // Persist app-process hook events beyond the volatile logcat ring buffer
+        if (context != null) {
+            val archived = withContext(Dispatchers.IO) {
+                HookEventArchive.mergeAndPersist(context, hookEvents, cutoff)
+            }
+            list.addAll(archived)
+        } else {
+            list.addAll(hookEvents)
+        }
+
         return list
             .sortedByDescending { it.ts }
             .take(limit)
     }
 
-    suspend fun clearEvents(): Boolean {
+    suspend fun clearEvents(context: Context? = null): Boolean {
         clearedBeforeTs = System.currentTimeMillis()
+        if (context != null) {
+            withContext(Dispatchers.IO) { HookEventArchive.clear(context) }
+        }
         if (PrivilegedShell.resolveActiveBackend() != ActiveBackend.ROOT) {
             return true
         }

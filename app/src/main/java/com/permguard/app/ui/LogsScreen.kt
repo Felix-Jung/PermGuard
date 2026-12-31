@@ -85,7 +85,8 @@ private val LOG_FILTER_LABELS = listOf(
     "剪贴板",
     "定位",
     "重力传感",
-    "音视频"
+    "音视频",
+    "追踪拦截"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -133,6 +134,7 @@ fun LogsScreen(
                 5 -> normOp.contains("LOCATION")
                 6 -> normOp == "MOTION_SENSORS" || normOp == "BODY_SENSORS" || normOp == "ACTIVITY_RECOGNITION"
                 7 -> normOp == "CAMERA" || normOp == "RECORD_AUDIO"
+                8 -> normOp == "TRACKER_BLOCK"
                 else -> true
             }
             if (!matchChip) return@filter false

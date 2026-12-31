@@ -1164,6 +1164,35 @@ class SystemServerHookEntry : IXposedHookLoadPackage {
             } else {
                 "partial: SettingsProvider(0)"
             }
+
+            // Per-app hook config channel: callers receive ONLY their own rules (motion / tracker),
+            // resolved from the Binder calling UID. Nothing is written into world-readable Settings.
+            runCatching {
+                XposedBridge.hookAllMethods(settingsProviderCls, "call", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            val args = param.args ?: return
+                            val method = when {
+                                args.size >= 4 && args[1] is String -> args[1] as String
+                                args.isNotEmpty() && args[0] is String -> args[0] as String
+                                else -> return
+                            }
+                            if (method != AppHookConf.METHOD) return
+                            val uid = Binder.getCallingUid()
+                            if (uid < 10000) {
+                                param.result = null
+                                return
+                            }
+                            val explicitPkg = runCatching {
+                                XposedHelpers.callMethod(param.thisObject, "getCallingPackage") as? String
+                            }.getOrNull()
+                            val pkg = resolveCallingPackage(uid, explicitPkg)
+                            param.result = SystemPolicyEngine.hookConfFor(pkg, uid)?.toBundle()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                })
+            }
             SystemEventLogger.setHookStatus("android_id", status)
         }.onFailure {
             androidIdHooked.set(false)

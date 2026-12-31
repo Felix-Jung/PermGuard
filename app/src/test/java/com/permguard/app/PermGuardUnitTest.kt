@@ -7,6 +7,11 @@ import com.permguard.app.noir.Domains
 import com.permguard.app.noir.Rules
 import com.permguard.app.noir.Urls
 import com.permguard.app.root.XposedScopeController
+import com.permguard.app.data.HookEventArchive
+import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.Category
+import com.permguard.app.noir.NoirScanStore
+import com.permguard.app.noir.ScanSummary
 import com.permguard.app.xposed.NetworkRuleMatcher
 import com.permguard.app.data.AttentionKind
 import com.permguard.app.data.PlaceNameResolver
@@ -392,21 +397,43 @@ class PermGuardUnitTest {
         assertFalse(AppMotionSensorHook.isMotionSensorType(6)) // TYPE_PRESSURE
         assertFalse(AppMotionSensorHook.isMotionSensorType(2)) // TYPE_MAGNETIC_FIELD
 
-        // Settings.Global compact config round-trip
-        val cfg = PermConfig(
-            strictBackgroundMode = true,
-            appRules = mapOf(
-                "com.example.shop" to mapOf("MOTION_SENSORS" to PermMode.IGNORE),
-                "com.example.video" to mapOf("MOTION_SENSORS" to PermMode.DENY),
-                "com.example.chat" to mapOf("MOTION_SENSORS" to PermMode.FOREGROUND)
+        // Per-caller hook config (replaces world-readable Settings.Global payload)
+        SystemPolicyEngine.setSnapshotForTesting(
+            SystemPolicyEngine.PolicySnapshot(
+                updatedMs = 42L,
+                appRules = mapOf(
+                    "com.example.shop" to mapOf("MOTION_SENSORS" to PermMode.IGNORE),
+                    "com.example.video" to mapOf("MOTION_SENSORS" to PermMode.DENY),
+                    "com.example.chat" to mapOf("CAMERA" to PermMode.DENY)
+                ),
+                trackerRules = mapOf(
+                    "com.example.shop" to SystemPolicyEngine.TrackerRule(
+                        enabled = true,
+                        blocked = setOf("umeng.com"),
+                        allowed = setOf("push.umeng.com")
+                    )
+                )
             )
         )
-        val raw = PolicyStore.buildMotionGlobalConf(cfg)
-        assertTrue(raw.startsWith("strictBg=1;"))
-        assertEquals(PermMode.IGNORE, AppMotionSensorHook.parseModeForPackage(raw, "com.example.shop"))
-        assertEquals(PermMode.DENY, AppMotionSensorHook.parseModeForPackage(raw, "com.example.video"))
-        assertEquals(PermMode.FOREGROUND, AppMotionSensorHook.parseModeForPackage(raw, "com.example.chat"))
-        assertEquals(PermMode.DEFAULT, AppMotionSensorHook.parseModeForPackage(raw, "com.example.other"))
+        try {
+            val shop = SystemPolicyEngine.hookConfFor("com.example.shop", 10123)
+            assertEquals(PermMode.IGNORE, shop?.motionMode)
+            assertEquals(true, shop?.trackerEnabled)
+            assertEquals(setOf("umeng.com"), shop?.trackerBlocked)
+            assertEquals(setOf("push.umeng.com"), shop?.trackerAllowed)
+            assertEquals(42L, shop?.version)
+
+            val video = SystemPolicyEngine.hookConfFor("com.example.video", 10124)
+            assertEquals(PermMode.DENY, video?.motionMode)
+            assertEquals(false, video?.trackerEnabled)
+
+            // Apps without motion/tracker rules and protected callers get nothing (stock-identical null)
+            assertNull(SystemPolicyEngine.hookConfFor("com.example.chat", 10125))
+            assertNull(SystemPolicyEngine.hookConfFor("com.example.other", 10126))
+            assertNull(SystemPolicyEngine.hookConfFor("com.example.shop", 1000))
+        } finally {
+            SystemPolicyEngine.resetForTesting()
+        }
     }
 
     @Test
@@ -1110,5 +1137,48 @@ class PermGuardUnitTest {
             "/data/adb/lspd/cli scope add com.permguard.app com.tencent.mm/0 && (am force-stop com.tencent.mm 2>/dev/null || true)",
             cmd
         )
+    }
+
+    private fun audit(pkg: String, score: Int, hosts: List<String>, lastUpdate: Long = 1L) = AppAuditResult(
+        pkg = pkg, appName = pkg, uid = 10100, isSystem = false, debuggable = false,
+        versionName = "1", versionCode = 1L, sharedUid = null,
+        permissions = emptyList(), grantedPermissions = emptyList(), dataTypes = emptyList(),
+        trackerHosts = hosts, reviewHosts = emptyList(), functionalHosts = emptyList(),
+        commandEndpoints = emptyList(), trackerSdks = emptyList(), category = Category.OTHER,
+        vendor = null, score = score, scoreReasons = emptyMap(), recommendations = emptyList(),
+        lastUpdateTime = lastUpdate
+    )
+
+    @Test
+    fun noirScanStore_upsertReplacesEntryAndRecomputesTotals() {
+        assertNull(NoirScanStore.upsert(null, audit("com.a", 5, emptyList())))
+
+        val base = ScanSummary(
+            scannedAtMillis = 1L, totalPackagesOnDevice = 10, candidatePackages = 2, highRiskCount = 1,
+            uniqueTrackerDomains = listOf("alog.umeng.com"),
+            apps = listOf(audit("com.a", 20, listOf("alog.umeng.com")), audit("com.b", 3, emptyList()))
+        )
+        val merged = NoirScanStore.upsert(base, audit("com.a", 4, emptyList()))!!
+        assertEquals(0, merged.highRiskCount)
+        assertTrue(merged.uniqueTrackerDomains.isEmpty())
+        assertEquals(listOf("com.a", "com.b"), merged.apps.map { it.pkg })
+
+        val added = NoirScanStore.upsert(base, audit("com.c", 30, listOf("api.ad.xiaomi.com")))!!
+        assertEquals(3, added.candidatePackages)
+        assertEquals("com.c", added.apps.first().pkg)
+        assertEquals(listOf("alog.umeng.com", "api.ad.xiaomi.com"), added.uniqueTrackerDomains)
+    }
+
+    @Test
+    fun hookEventArchive_mergesDedupesAndDropsExpiredOrCleared() {
+        val now = 10L * 24 * 3600 * 1000
+        val old = PermEvent(ts = now - 8L * 24 * 3600 * 1000, pkg = "com.a", op = "TRACKER_BLOCK", action = "DENY", detail = "x")
+        val e1 = PermEvent(ts = now - 1000, pkg = "com.a", op = "TRACKER_BLOCK", action = "DENY", detail = "alog.umeng.com")
+        val e2 = PermEvent(ts = now - 500, pkg = "com.b", op = "MOTION_SENSORS", action = "IGNORE", detail = "accel")
+        val merged = HookEventArchive.mergeEvents(listOf(old, e1), listOf(e1, e2), now, cutoffTs = 0L)
+        assertEquals(listOf(e2, e1), merged)
+
+        val afterClear = HookEventArchive.mergeEvents(listOf(e1, e2), emptyList(), now, cutoffTs = now - 700)
+        assertEquals(listOf(e2), afterClear)
     }
 }

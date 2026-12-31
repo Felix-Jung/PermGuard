@@ -107,7 +107,8 @@ data class AppAuditResult(
     val score: Int,
     val scoreReasons: Map<String, Int>,
     val recommendations: List<Recommendation>,
-    val endpointsTruncated: Boolean = false
+    val endpointsTruncated: Boolean = false,
+    val lastUpdateTime: Long = 0L
 ) {
     val allUploadHosts: List<String>
         get() = (trackerHosts + reviewHosts + functionalHosts).distinct().sorted()
@@ -120,5 +121,6 @@ data class ScanSummary(
     val candidatePackages: Int,
     val highRiskCount: Int,
     val uniqueTrackerDomains: List<String>,
-    val apps: List<AppAuditResult>
+    val apps: List<AppAuditResult>,
+    val reusedCount: Int = 0
 )

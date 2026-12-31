@@ -158,7 +158,8 @@ data class InstalledAppInfo(
     val versionName: String,
     val firstInstallTime: Long,
     val declaredPermissions: Set<String> = emptySet(),
-    val isDisabled: Boolean = false
+    val isDisabled: Boolean = false,
+    val lastUpdateTime: Long = 0L
 )
 
 data class AppMetaInfo(
