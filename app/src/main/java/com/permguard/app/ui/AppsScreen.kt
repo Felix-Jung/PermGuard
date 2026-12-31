@@ -75,7 +75,8 @@ fun AppsScreen(
     onBatchApplyTemplate: (PermTemplate, List<String>) -> Unit,
     onSetPermForApp: (String, PermSpec, PermMode) -> Unit,
     onApplyOpToApps: (PermSpec, PermMode, List<String>) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onOpenGlobalNoir: () -> Unit = {}
 ) {
     val isDark = LocalIsDarkTheme.current
     val accent = PermPalette.accent(isDark)
@@ -201,6 +202,12 @@ fun AppsScreen(
                             }
                         )
                     } else {
+                        SoftPill(
+                            text = if (state.noirScanning) "扫描中" else "全局扫描",
+                            bg = PermPalette.card(isDark),
+                            textColor = PermPalette.textPrimary(isDark),
+                            onClick = onOpenGlobalNoir
+                        )
                         SoftPill(
                             text = "批量管理",
                             bg = accent,

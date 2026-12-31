@@ -31,6 +31,8 @@ import com.permguard.app.model.PermTemplate
 import com.permguard.app.model.SystemHookStatus
 import com.permguard.app.noir.ApkScanner
 import com.permguard.app.noir.AppAuditResult
+import com.permguard.app.noir.ScanProgress
+import com.permguard.app.noir.ScanSummary
 import com.permguard.app.root.ActiveBackend
 import com.permguard.app.root.AppManagerController
 import com.permguard.app.root.AppOpsController
@@ -75,6 +77,10 @@ data class MainUiState(
     val selectedAppStatsRange: StatsRange = StatsRange.TODAY_24H,
     val selectedAppAudit: AppAuditResult? = null,
     val isScanningAppAudit: Boolean = false,
+    val noirSummary: ScanSummary? = null,
+    val noirScanning: Boolean = false,
+    val noirProgress: ScanProgress? = null,
+    val showGlobalNoirSheet: Boolean = false,
     val isDetailLoading: Boolean = false,
     val showOnboardingSheet: Boolean = false,
     val isRequestingAuth: Boolean = false,
@@ -495,7 +501,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedAppPkg = pkg,
                 selectedAppMeta = null,
                 selectedAppAnalytics = null,
-                selectedAppAudit = null,
+                selectedAppAudit = it.noirSummary?.apps?.firstOrNull { app -> app.pkg == pkg },
                 isScanningAppAudit = false,
                 isDetailLoading = true
             )
@@ -2118,6 +2124,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    fun openGlobalNoirScan() {
+        _uiState.update { it.copy(showGlobalNoirSheet = true) }
+        if (_uiState.value.noirSummary == null && !_uiState.value.noirScanning) {
+            startGlobalPrivacyScan()
+        }
+    }
+
+    fun dismissGlobalNoirScan() {
+        _uiState.update { it.copy(showGlobalNoirSheet = false) }
+    }
+
+    fun startGlobalPrivacyScan() {
+        if (_uiState.value.noirScanning) return
+        _uiState.update { it.copy(noirScanning = true, noirProgress = null) }
+        viewModelScope.launch {
+            try {
+                val ctx = getApplication<Application>()
+                val finalSummary = ApkScanner.scanDevice(
+                    context = ctx,
+                    onProgress = { prog ->
+                        _uiState.update { it.copy(noirProgress = prog) }
+                    },
+                    onPartialSummary = { partial ->
+                        _uiState.update { it.copy(noirSummary = partial) }
+                    }
+                )
+                _uiState.update {
+                    it.copy(
+                        noirSummary = finalSummary,
+                        noirScanning = false,
+                        noirProgress = null,
+                        snackbarMessage = "全机扫描完成：${finalSummary.candidatePackages} 款候选 · ${finalSummary.highRiskCount} 款高风险 · ${finalSummary.uniqueTrackerDomains.size} 个追踪域名"
+                    )
+                }
+            } catch (err: Throwable) {
+                val msg = err.message?.takeIf { it.isNotBlank() && it.any { ch -> ch.code in 0x4E00..0x9FFF } }
+                    ?: "全机扫描失败，请确认已授予应用列表权限"
+                _uiState.update {
+                    it.copy(
+                        noirScanning = false,
+                        noirProgress = null,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun applyNoirBatchBlockTrackers(results: List<AppAuditResult>) {
+        val whitelist = _uiState.value.config.whitelistPackages
+        val targets = results.filter {
+            it.trackerHosts.isNotEmpty() &&
+                !PermCatalog.isFrameworkExcludedFromBulk(it.pkg) &&
+                it.pkg !in whitelist
+        }
+        if (targets.isEmpty()) {
+            _uiState.update { it.copy(snackbarMessage = "没有可批量拦截的追踪域名") }
+            return
+        }
+        var totalDomains = 0
+        updateTrackerConfig(
+            transform = { cfg ->
+                val map = cfg.trackerBlockedDomains.toMutableMap()
+                val enabled = cfg.trackerBlockEnabledPackages.toMutableSet()
+                targets.forEach { app ->
+                    val cleaned = app.trackerHosts.mapNotNull { normalizeDomainRule(it) }
+                    if (cleaned.isNotEmpty()) {
+                        val merged = (map[app.pkg].orEmpty() + cleaned).toCollection(LinkedHashSet())
+                        map[app.pkg] = merged
+                        enabled.add(app.pkg)
+                        totalDomains += cleaned.size
+                    }
+                }
+                cfg.copy(
+                    trackerBlockedDomains = map,
+                    trackerBlockEnabledPackages = enabled
+                )
+            },
+            message = "已为 ${targets.size} 款应用添加拦截规则（请在 LSPosed/Vector 按需勾选目标应用）"
+        )
     }
 }
 

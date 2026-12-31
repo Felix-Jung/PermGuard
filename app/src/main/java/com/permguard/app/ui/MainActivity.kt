@@ -451,7 +451,8 @@ private fun PermGuardApp(
                                         scope.launch { pagerState.animateScrollToPage(3) }
                                         vm.refreshLogs()
                                     },
-                                    onOpenApp = { vm.openAppDetail(it) }
+                                    onOpenApp = { vm.openAppDetail(it) },
+                                    onOpenGlobalNoir = { vm.openGlobalNoirScan() }
                                 )
 
                                 1 -> AppsScreen(
@@ -460,7 +461,8 @@ private fun PermGuardApp(
                                     onBatchApplyTemplate = { tpl, pkgs -> vm.applyTemplateToApps(tpl, pkgs) },
                                     onSetPermForApp = { pkg, spec, mode -> vm.setPermissionMode(pkg, spec, mode) },
                                     onApplyOpToApps = { spec, mode, pkgs -> vm.applyOpModeToApps(spec, mode, pkgs) },
-                                    onRefresh = { vm.refreshAll() }
+                                    onRefresh = { vm.refreshAll() },
+                                    onOpenGlobalNoir = { vm.openGlobalNoirScan() }
                                 )
 
                                 2 -> TemplatesScreen(
@@ -554,6 +556,16 @@ private fun PermGuardApp(
                 }
             }
         }
+    }
+
+    if (state.showGlobalNoirSheet) {
+        GlobalNoirScanSheet(
+            state = state,
+            onStartScan = { vm.startGlobalPrivacyScan() },
+            onBatchBlockTrackers = { apps -> vm.applyNoirBatchBlockTrackers(apps) },
+            onOpenApp = { pkg -> vm.openAppDetail(pkg) },
+            onDismiss = { vm.dismissGlobalNoirScan() }
+        )
     }
 
     if (state.showOnboardingSheet) {

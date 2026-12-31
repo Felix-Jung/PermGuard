@@ -176,7 +176,8 @@ fun OverviewScreen(
     onImportJson: (String) -> Unit,
     onGoApps: () -> Unit,
     onGoLogs: () -> Unit,
-    onOpenApp: (String) -> Unit
+    onOpenApp: (String) -> Unit,
+    onOpenGlobalNoir: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -773,6 +774,60 @@ fun OverviewScreen(
                 IndigoSwitch(
                     checked = state.config.strictBackgroundMode,
                     onCheckedChange = onToggleStrictBg
+                )
+            }
+
+            HairlineDivider(startIndent = 46.dp)
+
+            // Row 5: 全机隐私扫描（NOIR）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenGlobalNoir() }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TintedIconBox(
+                    icon = PermIcons.ShieldAlert,
+                    tint = if ((state.noirSummary?.highRiskCount ?: 0) > 0) {
+                        PermPalette.errorText(isDark)
+                    } else {
+                        accent
+                    },
+                    bg = if ((state.noirSummary?.highRiskCount ?: 0) > 0) {
+                        PermPalette.errorContainer(isDark)
+                    } else {
+                        PermPalette.accentSoft(isDark)
+                    },
+                    size = 34.dp,
+                    cornerRadius = 10.dp
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "全机隐私扫描（NOIR）",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.5.sp),
+                        color = PermPalette.textPrimary(isDark),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = when {
+                            state.noirScanning && state.noirProgress != null ->
+                                "正在扫描 ${state.noirProgress.current}/${state.noirProgress.total}…"
+                            state.noirSummary != null ->
+                                "发现 ${state.noirSummary.highRiskCount} 款高风险 · ${state.noirSummary.uniqueTrackerDomains.size} 个追踪域名"
+                            else -> "离线扫描全机追踪 SDK、域名并一键拦截"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PermPalette.textSecondary(isDark),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                SoftPill(
+                    text = if (state.noirScanning) "扫描中" else if (state.noirSummary != null) "查看 ›" else "去扫描",
+                    bg = PermPalette.accentSoft(isDark),
+                    textColor = accent
                 )
             }
         }
